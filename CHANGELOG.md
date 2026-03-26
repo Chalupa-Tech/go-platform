@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-03-25
+
+### Added
+- Trace-aware slog handler: automatically injects `trace_id` and `span_id` into log records when a span is active in context
+- `Middleware(next http.Handler) http.Handler` — HTTP server middleware using `otelhttp` for automatic server spans
+- `Transport(base http.RoundTripper) http.RoundTripper` — HTTP client transport wrapper for automatic client spans
+
+### Changed
+- Upgraded OpenTelemetry dependencies to v1.42.0
+- Upgraded Go minimum version to 1.25
+
 ## [0.1.2] - 2026-01-30
 
 ### Fixed

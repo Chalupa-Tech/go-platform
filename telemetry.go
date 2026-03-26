@@ -18,8 +18,10 @@ import (
 // Init sets up the global logger and OpenTelemetry tracer.
 // It configures slog to use JSON handler and OTel to export traces via OTLP/gRPC.
 func Init(ctx context.Context, serviceName, version string) (shutdown func(), err error) {
-	// 1. Configure slog (structured logging)
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	// 1. Configure slog (structured logging with trace context injection)
+	jsonHandler := slog.NewJSONHandler(os.Stdout, nil)
+	traceAwareHandler := newTraceHandler(jsonHandler)
+	logger := slog.New(traceAwareHandler)
 	logger = logger.With(
 		slog.String("service", serviceName),
 		slog.String("version", version),
