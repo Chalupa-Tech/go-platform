@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- CI workflow updated to Go 1.25 to match go.mod requirement
+
 ## [0.2.0] - 2026-03-25
 
 ### Added
