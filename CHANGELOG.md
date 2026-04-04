@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Server` type for standard instrumented admin HTTP surface (`/healthz`, `/readyz`, `/metrics`)
+- `WithReadyCheck` and `WithHandler` functional options for Server customization
+
 ### Fixed
 - CI workflow updated to Go 1.25 to match go.mod requirement
 
