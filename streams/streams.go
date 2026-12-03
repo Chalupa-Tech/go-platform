@@ -1,0 +1,121 @@
+// Package streams holds the JetStream stream definitions and subject names
+// that services share, so each stream has one definition.
+//
+// A stream's configuration is re-applied with CreateOrUpdateStream by every
+// service that declares it, and the last one to start wins; every service
+// must therefore use the function here rather than its own copy.
+//
+// Payload types are not here: each service decodes the fields it needs.
+package streams
+
+import (
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// SCHWAB_TOKENS: token lifecycle events published by go-schwab-auth and
+// consumed by go-notify.
+const (
+	Tokens       = "SCHWAB_TOKENS"
+	TokensMaxAge = 6 * time.Hour
+	// TokensAll matches every token subject.
+	TokensAll = "schwab.token.>"
+
+	SubjectTokenExpiring  = "schwab.token.expiring"
+	SubjectTokenRefreshed = "schwab.token.refreshed"
+	SubjectTokenFailed    = "schwab.token.failed"
+	SubjectTokenExpired   = "schwab.token.expired"
+)
+
+// TokensConfig is the SCHWAB_TOKENS stream definition.
+func TokensConfig(replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:      Tokens,
+		Subjects:  []string{TokensAll},
+		Retention: jetstream.WorkQueuePolicy,
+		MaxAge:    TokensMaxAge,
+		Replicas:  replicas,
+	}
+}
+
+// SCHWAB_MARKET: market and account data published by go-schwab-feed and
+// consumed by go-market-store.
+const (
+	Market         = "SCHWAB_MARKET"
+	MarketMaxAge   = 48 * time.Hour
+	MarketMaxBytes = 512 * 1024 * 1024 // 512 MiB
+	// MarketAll matches every market subject.
+	MarketAll = "market.>"
+
+	// Per-symbol or per-index subjects: publish to the builder's result,
+	// subscribe with Wildcard.
+	SubjectQuote   = "market.quote"
+	SubjectHistory = "market.history"
+	SubjectOptions = "market.options"
+	SubjectMovers  = "market.movers"
+
+	// Single subjects.
+	SubjectPositions    = "market.positions"
+	SubjectAccount      = "market.account"
+	SubjectOrders       = "market.orders"
+	SubjectTransactions = "market.transactions"
+)
+
+// MarketConfig is the SCHWAB_MARKET stream definition.
+func MarketConfig(replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:      Market,
+		Subjects:  []string{MarketAll},
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    MarketMaxAge,
+		MaxBytes:  MarketMaxBytes,
+		Replicas:  replicas,
+	}
+}
+
+// QuoteSubject is market.quote.<symbol>.
+func QuoteSubject(symbol string) string { return SubjectQuote + "." + symbol }
+
+// HistorySubject is market.history.<symbol>.
+func HistorySubject(symbol string) string { return SubjectHistory + "." + symbol }
+
+// OptionsSubject is market.options.<symbol>.
+func OptionsSubject(symbol string) string { return SubjectOptions + "." + symbol }
+
+// MoversSubject is market.movers.<index>.
+func MoversSubject(index string) string { return SubjectMovers + "." + index }
+
+// EVENTS: external events published by go-event-feed.
+const (
+	Events           = "EVENTS"
+	EventsMaxAge     = 7 * 24 * time.Hour
+	EventsMaxBytes   = 128 * 1024 * 1024 // 128 MiB
+	EventsDuplicates = 2 * time.Minute
+	// EventsAll matches every event subject.
+	EventsAll = "events.>"
+
+	SubjectEvents = "events"
+)
+
+// EventsConfig is the EVENTS stream definition.
+func EventsConfig(replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:       Events,
+		Subjects:   []string{EventsAll},
+		Retention:  jetstream.LimitsPolicy,
+		MaxAge:     EventsMaxAge,
+		MaxBytes:   EventsMaxBytes,
+		Duplicates: EventsDuplicates,
+		Replicas:   replicas,
+	}
+}
+
+// EventSubject is events.<source>.<eventType>.
+func EventSubject(source, eventType string) string {
+	return SubjectEvents + "." + source + "." + eventType
+}
+
+// Wildcard matches every subject one or more tokens below subject:
+// Wildcard(SubjectQuote) is "market.quote.>".
+func Wildcard(subject string) string { return subject + ".>" }

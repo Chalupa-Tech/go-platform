@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
+### Changed
+- The repository is renamed from `go-telemetry` to `go-platform`, and the module path is now `github.com/Chalupa-Tech/go-platform`.
+  Tags up to v0.3.0 keep the old path; an importer switches path when it moves to v0.4.0.
+- The `telemetry` package moves from the module root to `github.com/Chalupa-Tech/go-platform/telemetry`, beside the new packages.
+  Its API is unchanged apart from the addition below: an importer changes the import path and nothing else.
+- Requires nats.go v1.53.0, whose message iterators remove their connection-status listeners when stopped (v1.49.0 kept one per iterator); services on v1.42 or v1.49 move up when they import this version.
+  v1.53.0 is the newest release that builds with Go 1.25.
+- Importers' module graphs now include the NATS client, the NATS server (a test dependency of `natsconn`) and the OpenBao API client, whichever packages they import.
+  A binary links only the packages it imports.
+
+### Added
+- `telemetry.Init` takes options; `WithLogLevel` sets the global logger's level (a `*slog.LevelVar` can change it at run time).
+  The three-argument call is unchanged.
+- `natsconn.Connect`: a NATS connection that reconnects forever every 2s, retries a failed first connect in the background, logs each disconnect, reconnect, close and async error once, and keeps `natsconn_connected` and `natsconn_disconnects_total` current.
+  `Conn.Connected()` suits a readiness check.
+- `natsconn.Run`: a durable pull-consumer loop that classes each iterator error (timeout, transient, terminal, closed), backs off with a cap and jitter after every error, recreates a deleted or lost consumer, returns `ErrConnClosed` on a closed connection and `ErrRecoveryTimeout` after `MaxRecovery` (default 2 minutes) of failure.
+  Counted in `natsconn_consume_errors_total{class}` and `natsconn_consumer_recreations_total`.
+- `natsconn` trace helpers: `HeaderCarrier`, `Inject`, `Extract`, `StartPublish` and `StartProcess`, which carry W3C trace context on NATS message headers.
+  `Run` starts a process span per message that continues the publisher's trace.
+- `bao`: the OpenBao client from go-schwab-auth (`New`, `ReadSecret`, `WriteSecret`, re-login and one retry on 403), with its tests.
+  `ReadCredentials` and `WriteTokenMetadata` stay in go-schwab-auth.
+- `streams`: names, subjects, subject builders and one `StreamConfig` function per stream (`TokensConfig`, `MarketConfig`, `EventsConfig`), copied from the services without changing a field.
+
 ## [0.3.0] - 2026-04-04
 
 ### Added
