@@ -1,0 +1,573 @@
+package natsconn
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+const (
+	testStream   = "RUNNER_TEST"
+	testConsumer = "runner-test"
+	testSubject  = "runner.test.>"
+)
+
+// testServer is an embedded JetStream server reached in-process (the session
+// sandbox, and some CI runners, cannot listen on a port). It can be stopped
+// and restarted on the same store directory; clients reconnect through
+// InProcessConn, which always reaches the current server.
+type testServer struct {
+	t     *testing.T
+	store string
+	mu    sync.Mutex
+	srv   *server.Server
+}
+
+func startTestServer(t *testing.T) *testServer {
+	t.Helper()
+	ts := &testServer{t: t, store: t.TempDir()}
+	ts.start()
+	t.Cleanup(ts.stop)
+	return ts
+}
+
+func (ts *testServer) start() {
+	ts.t.Helper()
+	srv, err := server.NewServer(&server.Options{
+		JetStream:  true,
+		StoreDir:   ts.store,
+		DontListen: true,
+		NoLog:      true,
+		NoSigs:     true,
+	})
+	if err != nil {
+		ts.t.Fatalf("new server: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		ts.t.Fatal("server not ready")
+	}
+	ts.mu.Lock()
+	ts.srv = srv
+	ts.mu.Unlock()
+}
+
+func (ts *testServer) stop() {
+	ts.mu.Lock()
+	srv := ts.srv
+	ts.srv = nil
+	ts.mu.Unlock()
+	if srv != nil {
+		srv.Shutdown()
+		srv.WaitForShutdown()
+	}
+}
+
+func (ts *testServer) current() *server.Server {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.srv
+}
+
+// InProcessConn implements nats.InProcessConnProvider.
+func (ts *testServer) InProcessConn() (net.Conn, error) {
+	srv := ts.current()
+	if srv == nil {
+		return nil, errors.New("test server is stopped")
+	}
+	return srv.InProcessConn()
+}
+
+func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// connect opens a connection through Connect with fast reconnects for tests.
+func connect(t *testing.T, ts *testServer) *Conn {
+	t.Helper()
+	c, err := Connect(nats.DefaultURL, t.Name(), discardLogger(),
+		nats.InProcessServer(ts), nats.ReconnectWait(50*time.Millisecond))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+func setupStream(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:     testStream,
+		Subjects: []string{testSubject},
+		Storage:  jetstream.FileStorage,
+	}); err != nil {
+		t.Fatalf("create stream: %v", err)
+	}
+}
+
+// recorder is the runner's error hook in tests: it keeps every error the
+// runner saw, with its class, so a test can say which error a failure produced.
+type recorder struct {
+	mu   sync.Mutex
+	errs []recordedErr
+}
+
+type recordedErr struct {
+	class ErrorClass
+	err   error
+}
+
+func (r *recorder) hook(class ErrorClass, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errs = append(r.errs, recordedErr{class, err})
+}
+
+func (r *recorder) snapshot() []recordedErr {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedErr(nil), r.errs...)
+}
+
+func (r *recorder) log(t *testing.T) {
+	t.Helper()
+	for i, e := range r.snapshot() {
+		t.Logf("error %d: class=%s err=%v", i+1, e.class, e.err)
+	}
+}
+
+func (r *recorder) count(class ErrorClass) int {
+	n := 0
+	for _, e := range r.snapshot() {
+		if e.class == class {
+			n++
+		}
+	}
+	return n
+}
+
+// harness runs a Runner in the background and counts delivered messages.
+type harness struct {
+	t        *testing.T
+	conn     *Conn
+	js       jetstream.JetStream
+	rec      *recorder
+	got      atomic.Int64
+	done     chan error
+	cancel   context.CancelFunc
+	recreate atomic.Int64
+}
+
+func newHarness(t *testing.T, ts *testServer, mutate func(*RunnerConfig)) *harness {
+	t.Helper()
+	conn := connect(t, ts)
+	js, err := jetstream.New(conn.Conn)
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	setupStream(t, js)
+
+	h := &harness{t: t, conn: conn, js: js, rec: &recorder{}, done: make(chan error, 1)}
+	cfg := RunnerConfig{
+		Stream: testStream,
+		Consumer: jetstream.ConsumerConfig{
+			Durable:       testConsumer,
+			AckPolicy:     jetstream.AckExplicitPolicy,
+			FilterSubject: testSubject,
+		},
+		Handler: func(ctx context.Context, msg jetstream.Msg) {
+			_ = msg.Ack()
+			h.got.Add(1)
+		},
+		Logger:         discardLogger(),
+		PullExpiry:     2 * time.Second,
+		PullHeartbeat:  500 * time.Millisecond,
+		BackoffInitial: 20 * time.Millisecond,
+		BackoffMax:     200 * time.Millisecond,
+		MaxRecovery:    10 * time.Second,
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	cfg.onError = h.rec.hook
+	cfg.onRecreate = func() { h.recreate.Add(1) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
+	go func() { h.done <- Run(ctx, js, cfg) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-h.done:
+		case <-time.After(5 * time.Second):
+			t.Error("runner did not stop after cancel")
+		}
+	})
+	return h
+}
+
+func (h *harness) publish(n int) {
+	h.t.Helper()
+	for i := 0; i < n; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := h.js.Publish(ctx, "runner.test.msg", []byte("x"))
+		cancel()
+		if err != nil {
+			h.t.Fatalf("publish: %v", err)
+		}
+	}
+}
+
+func (h *harness) waitFor(n int64, within time.Duration) {
+	h.t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if h.got.Load() >= n {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.rec.log(h.t)
+	h.t.Fatalf("got %d messages, want %d within %s", h.got.Load(), n, within)
+}
+
+// maxErrors bounds how many errors a recovery may take: a hot loop produces
+// thousands in the same window.
+const maxErrors = 30
+
+func (h *harness) assertBounded() {
+	h.t.Helper()
+	if n := len(h.rec.snapshot()); n > maxErrors {
+		h.rec.log(h.t)
+		h.t.Fatalf("runner saw %d errors, want at most %d (hot loop?)", n, maxErrors)
+	}
+}
+
+func TestRunnerConsumes(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, nil)
+	h.publish(5)
+	h.waitFor(5, 5*time.Second)
+	if n := len(h.rec.snapshot()); n != 0 {
+		h.rec.log(t)
+		t.Fatalf("healthy run saw %d errors", n)
+	}
+}
+
+// The phase-19 incident: the consumer is deleted under a live iterator.
+func TestRunnerRecreatesDeletedConsumer(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, nil)
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.js.DeleteConsumer(ctx, testStream, testConsumer); err != nil {
+		t.Fatalf("delete consumer: %v", err)
+	}
+
+	// Wait for the runner to put the consumer back before publishing, so the
+	// test also shows that the new consumer starts from the stream's state.
+	deadline := time.Now().Add(5 * time.Second)
+	for h.recreate.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.publish(3)
+	h.waitFor(4, 5*time.Second)
+
+	h.rec.log(t)
+	if h.recreate.Load() == 0 {
+		t.Fatal("runner did not recreate the consumer")
+	}
+	if h.rec.count(ClassTerminal) == 0 {
+		t.Fatal("deletion was not classed terminal")
+	}
+	h.assertBounded()
+}
+
+// The server stops and comes back on the same port and store: the client
+// reconnects and consumption resumes without a spin while it was away.
+func TestRunnerServerRestart(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, nil)
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	ts.stop()
+	time.Sleep(time.Second)
+	ts.start()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !h.conn.Connected() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !h.conn.Connected() {
+		t.Fatal("client did not reconnect")
+	}
+	h.publish(3)
+	h.waitFor(4, 10*time.Second)
+	h.rec.log(t)
+	h.assertBounded()
+}
+
+// The server drops the client's connection; the client reconnects on its own.
+func TestRunnerServerDropsConnection(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, nil)
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	id, err := h.conn.GetClientID()
+	if err != nil {
+		t.Fatalf("client id: %v", err)
+	}
+	if err := ts.current().DisconnectClientByID(id); err != nil {
+		t.Fatalf("disconnect client: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	h.publish(3)
+	h.waitFor(4, 10*time.Second)
+	h.rec.log(t)
+	h.assertBounded()
+}
+
+// The client's own connection is closed for good: nothing can recover, so the
+// runner returns at once instead of retrying for MaxRecovery.
+func TestRunnerConnectionClosed(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, nil)
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	start := time.Now()
+	h.conn.Close()
+	select {
+	case err := <-h.done:
+		h.done <- err // let cleanup see it
+		h.rec.log(t)
+		if err == nil {
+			t.Fatal("runner returned nil after the connection closed")
+		}
+		if !errors.Is(err, ErrConnClosed) {
+			t.Fatalf("runner error = %v, want ErrConnClosed", err)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("runner took %s to give up on a closed connection", d)
+		}
+	case <-time.After(5 * time.Second):
+		h.rec.log(t)
+		t.Fatal("runner kept going on a closed connection")
+	}
+	h.assertBounded()
+}
+
+// Recovery that never succeeds ends after MaxRecovery with an error.
+func TestRunnerGivesUpAfterMaxRecovery(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, func(c *RunnerConfig) { c.MaxRecovery = time.Second })
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// Without its stream the consumer cannot be recreated.
+	if err := h.js.DeleteStream(ctx, testStream); err != nil {
+		t.Fatalf("delete stream: %v", err)
+	}
+
+	start := time.Now()
+	select {
+	case err := <-h.done:
+		h.done <- err
+		h.rec.log(t)
+		if !errors.Is(err, ErrRecoveryTimeout) {
+			t.Fatalf("runner error = %v, want ErrRecoveryTimeout", err)
+		}
+		if d := time.Since(start); d < 900*time.Millisecond || d > 4*time.Second {
+			t.Fatalf("runner gave up after %s, want about MaxRecovery (1s)", d)
+		}
+	case <-time.After(10 * time.Second):
+		h.rec.log(t)
+		t.Fatal("runner never gave up")
+	}
+	h.assertBounded()
+}
+
+func TestRunnerStopsOnCancel(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, nil)
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+	h.cancel()
+	select {
+	case err := <-h.done:
+		h.done <- err
+		if err != nil {
+			t.Fatalf("runner returned %v on cancel, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not stop on cancel")
+	}
+}
+
+func TestRunnerConfigValidation(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]RunnerConfig{
+		"no stream":                  {Consumer: jetstream.ConsumerConfig{Durable: "d"}, Handler: func(context.Context, jetstream.Msg) {}},
+		"no durable":                 {Stream: "S", Handler: func(context.Context, jetstream.Msg) {}},
+		"no handler":                 {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}},
+		"heartbeat too short":        {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}, Handler: func(context.Context, jetstream.Msg) {}, PullHeartbeat: 100 * time.Millisecond},
+		"heartbeat over half expiry": {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}, Handler: func(context.Context, jetstream.Msg) {}, PullHeartbeat: time.Second, PullExpiry: time.Second},
+		"bad backoff":                {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}, Handler: func(context.Context, jetstream.Msg) {}, BackoffInitial: time.Second, BackoffMax: time.Millisecond},
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := Run(ctx, nil, cfg); err == nil {
+				t.Fatal("want a config error")
+			}
+		})
+	}
+}
+
+func TestClassify(t *testing.T) {
+	cases := []struct {
+		err  error
+		want ErrorClass
+	}{
+		{nats.ErrTimeout, ClassTimeout},
+		{context.DeadlineExceeded, ClassTimeout},
+		{jetstream.ErrMsgIteratorClosed, ClassTerminal},
+		{jetstream.ErrConsumerDeleted, ClassTerminal},
+		{jetstream.ErrConsumerNotFound, ClassTerminal},
+		{jetstream.ErrNoHeartbeat, ClassTerminal},
+		{jetstream.ErrBadRequest, ClassTerminal},
+		{errors.Join(jetstream.ErrMsgIteratorClosed, jetstream.ErrConnectionClosed), ClassClosed},
+		{nats.ErrConnectionClosed, ClassClosed},
+		{jetstream.ErrConnectionClosed, ClassClosed},
+		{nats.ErrNoResponders, ClassTransient},
+		{jetstream.ErrStreamNotFound, ClassTransient},
+		{errors.New("something else"), ClassTransient},
+	}
+	for _, c := range cases {
+		if got := classify(c.err); got != c.want {
+			t.Errorf("classify(%v) = %s, want %s", c.err, got, c.want)
+		}
+	}
+}
+
+func TestBackoffCappedWithJitter(t *testing.T) {
+	b := newBackoff(10*time.Millisecond, 80*time.Millisecond)
+	var last time.Duration
+	for i := 0; i < 20; i++ {
+		d := b.next()
+		if d <= 0 || d > 80*time.Millisecond {
+			t.Fatalf("step %d: backoff %s outside (0, 80ms]", i, d)
+		}
+		last = d
+	}
+	if last < 40*time.Millisecond {
+		t.Fatalf("backoff did not grow to the cap: %s", last)
+	}
+	b.reset()
+	if d := b.next(); d > 10*time.Millisecond {
+		t.Fatalf("after reset backoff = %s, want at most 10ms", d)
+	}
+}
+
+// Reproduces phase-19's hot loop with the hand-written pattern the services
+// use today: after the consumer is deleted, Next returns ErrConsumerDeleted
+// once and then ErrMsgIteratorClosed at once, forever, so a loop that only
+// logs and continues spins.
+func TestHandWrittenLoopSpinsAfterDelete(t *testing.T) {
+	ts := startTestServer(t)
+	conn := connect(t, ts)
+	js, err := jetstream.New(conn.Conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupStream(t, js)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cons, err := js.CreateOrUpdateConsumer(ctx, testStream, jetstream.ConsumerConfig{
+		Durable: testConsumer, AckPolicy: jetstream.AckExplicitPolicy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iter, err := cons.Messages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer iter.Stop()
+	// Take one message first, so the iterator has a live pull on the server
+	// when the consumer goes. (Deleting before the first pull arrives gives
+	// ErrNoHeartbeat after two missed heartbeats instead.)
+	if _, err := js.Publish(ctx, "runner.test.msg", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := iter.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = msg.Ack()
+	if err := js.DeleteConsumer(ctx, testStream, testConsumer); err != nil {
+		t.Fatal(err)
+	}
+
+	_, first := iter.Next()
+	t.Logf("first error after delete: %v", first)
+	if !errors.Is(first, jetstream.ErrConsumerDeleted) {
+		t.Fatalf("first error = %v, want ErrConsumerDeleted", first)
+	}
+	start := time.Now()
+	const calls = 10000
+	for i := 0; i < calls; i++ {
+		if _, err := iter.Next(); !errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+			t.Fatalf("call %d: error = %v, want ErrMsgIteratorClosed", i, err)
+		}
+	}
+	elapsed := time.Since(start)
+	t.Logf("%d further Next calls returned ErrMsgIteratorClosed in %s", calls, elapsed)
+	if elapsed > time.Second {
+		t.Fatalf("Next blocked (%s for %d calls): no hot loop to reproduce", elapsed, calls)
+	}
+}
+
+// The consumer is lost while the client is away (the server comes back with
+// an empty store and the stream is recreated, as a publisher's start does), so
+// no "consumer deleted" notice is ever sent. Missed heartbeats must surface it.
+func TestRunnerConsumerLostWhileAway(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, nil)
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	ts.stop()
+	ts.store = t.TempDir()
+	ts.start()
+	deadline := time.Now().Add(10 * time.Second)
+	for !h.conn.Connected() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	setupStream(t, h.js)
+
+	h.publish(3)
+	h.waitFor(4, 15*time.Second)
+	h.rec.log(t)
+	if h.recreate.Load() == 0 {
+		t.Fatal("runner did not recreate the lost consumer")
+	}
+	h.assertBounded()
+}
