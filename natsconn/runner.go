@@ -63,7 +63,9 @@ type RunnerConfig struct {
 	// position: it starts where DeliverPolicy says, as it would on a process
 	// restart, so on a limits-retention stream the default DeliverAll replays
 	// the retained history. Choose DeliverPolicy, or make the handler
-	// idempotent, with that in mind.
+	// idempotent, with that in mind. A message buffered in the client when Run
+	// stops has been counted as delivered by the server: with a finite
+	// MaxDeliver, one on its last attempt is not redelivered.
 	Consumer jetstream.ConsumerConfig
 	// Handler processes one message and acks, naks or terms it. Required.
 	// ctx carries the publisher's trace context and the runner's process span.
@@ -290,7 +292,11 @@ func (r *runner) consume(ctx, hctx context.Context) error {
 			return nil
 		}
 		if err == nil {
-			r.healthyLocked()
+			// A message buffered before an outage proves nothing about the
+			// connection: only a delivery while it is up ends a failure.
+			if !r.inOutage && r.js.Conn().IsConnected() {
+				r.healthyLocked()
+			}
 			r.mu.Unlock()
 			r.handle(hctx, msg)
 			continue

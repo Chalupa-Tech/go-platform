@@ -846,3 +846,41 @@ func TestRunnerHandlerIsNotAHealthyPull(t *testing.T) {
 	close(release)
 	h.waitFor(1, 5*time.Second)
 }
+
+// Messages buffered before an outage are still handled during it, but they
+// do not end the failure: with the server gone, Run still gives up.
+func TestRunnerBufferedDeliveryIsNotRecovery(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.MaxRecovery = time.Second
+		c.PullMaxMessages = 20
+		inner := c.Handler
+		c.Handler = func(ctx context.Context, msg jetstream.Msg) {
+			time.Sleep(150 * time.Millisecond) // drain the buffer slowly, across the outage
+			inner(ctx, msg)
+		}
+	})
+	h.publish(20)
+	h.waitFor(1, 5*time.Second)
+	ts.stop()
+
+	select {
+	case err := <-h.done:
+		h.done <- err
+		h.rec.log(t)
+		if !errors.Is(err, ErrRecoveryTimeout) {
+			t.Fatalf("runner error = %v, want ErrRecoveryTimeout", err)
+		}
+		if n := h.got.Load(); n < 3 {
+			t.Fatalf("only %d messages handled; the test needs buffered deliveries during the outage", n)
+		}
+		// Whether Run then hangs depends on whether the iterator's heartbeat
+		// timer is still running; the fault itself is the cleared failure.
+		if n := h.healthy.Load(); n != 0 {
+			t.Fatalf("a buffered delivery during the outage was judged a recovery (%d times)", n)
+		}
+	case <-time.After(10 * time.Second):
+		h.rec.log(t)
+		t.Fatal("runner never gave up after buffered deliveries during an outage")
+	}
+}
