@@ -57,8 +57,13 @@ type RunnerConfig struct {
 	// Stream is the stream the consumer reads. Required.
 	Stream string
 	// Consumer is the durable consumer's configuration. Durable (or Name) is
-	// required. Run applies it with CreateOrUpdateConsumer at start and again
-	// whenever the consumer is lost.
+	// required, and AckPolicy must be AckExplicitPolicy (the zero value).
+	// Run applies it with CreateOrUpdateConsumer at start and again whenever
+	// the consumer is lost. A consumer recreated after it was deleted has no
+	// position: it starts where DeliverPolicy says, as it would on a process
+	// restart, so on a limits-retention stream the default DeliverAll replays
+	// the retained history. Choose DeliverPolicy, or make the handler
+	// idempotent, with that in mind.
 	Consumer jetstream.ConsumerConfig
 	// Handler processes one message and acks, naks or terms it. Required.
 	// ctx carries the publisher's trace context and the runner's process span.
@@ -92,6 +97,7 @@ type RunnerConfig struct {
 	// Test hooks.
 	onError    func(ErrorClass, error)
 	onRecreate func()
+	onHealthy  func()
 }
 
 func (c *RunnerConfig) name() string {
@@ -110,6 +116,11 @@ func (c *RunnerConfig) applyDefaults() error {
 	}
 	if c.Handler == nil {
 		return errors.New("natsconn: RunnerConfig.Handler is required")
+	}
+	if c.Consumer.AckPolicy != jetstream.AckExplicitPolicy {
+		// A message buffered in the client when Run stops is left unacked so
+		// the server redelivers it; without explicit acks it would be lost.
+		return errors.New("natsconn: RunnerConfig.Consumer must use AckExplicitPolicy")
 	}
 	if c.Destination == "" {
 		c.Destination = c.Stream
@@ -164,6 +175,8 @@ func (c *RunnerConfig) applyDefaults() error {
 //     the last tick) is counted once as a transient failure;
 //   - failing for longer than MaxRecovery returns ErrRecoveryTimeout, enforced
 //     by the watcher during waits, pauses and consumer recreation too.
+//     A verdict still pending at the deadline (a live iterator that has not yet
+//     waited a whole quiet interval) is awaited for at most one more interval.
 //     Failing ends with a delivered message, or with an interval of
 //     max(PullExpiry, 4*PullHeartbeat) in which a live iterator waited in
 //     Next, connected throughout, with no error, reconnect or recreation (an
@@ -261,22 +274,28 @@ func (r *runner) consume(ctx, hctx context.Context) error {
 
 	for {
 		r.mu.Lock()
-		if r.waitingSince.IsZero() {
-			r.waitingSince = time.Now()
-		}
+		r.waitingSince = time.Now()
 		r.mu.Unlock()
 
 		msg, err := iter.Next(jetstream.NextContext(ctx))
+
+		// Decide under the lock the watcher gives up under: either the
+		// give-up came first and no handler starts (a message taken at that
+		// moment is left unacked, for redelivery), or the handler is
+		// admitted and runs to the end with the caller's context.
+		r.mu.Lock()
+		r.waitingSince = time.Time{}
 		if ctx.Err() != nil {
-			// A message taken as the context ended is left unacked, for
-			// redelivery: no handler starts after shutdown or give-up.
+			r.mu.Unlock()
 			return nil
 		}
 		if err == nil {
-			r.healthy()
+			r.healthyLocked()
+			r.mu.Unlock()
 			r.handle(hctx, msg)
 			continue
 		}
+		r.mu.Unlock()
 
 		class := classify(err)
 		if fatal := r.fail(class, err); fatal != nil {
@@ -338,21 +357,33 @@ func (r *runner) watch(ctx context.Context, giveUp context.CancelCauseFunc) {
 		seen = reconnects
 
 		if fatal == nil && !r.failingSince.IsZero() {
-			if failing := now.Sub(r.failingSince); failing > r.cfg.MaxRecovery {
-				fatal = r.giveUpLocked(r.lastClass, errDisconnectedOrStalled(connected), failing)
-			} else if connected && !r.waitingSince.IsZero() &&
-				now.Sub(r.waitingSince) >= r.quietFor && now.Sub(r.quietSince) >= r.quietFor {
-				// A live iterator has waited in Next for a whole quiet
-				// interval, connected, with nothing going wrong.
+			// A live iterator is one waiting in Next on a connection that is
+			// up. Once it has waited a whole quiet interval with nothing going
+			// wrong, the pull is healthy. A verdict that is still pending at
+			// the deadline is awaited, for at most one more quiet interval.
+			since := r.waitingSince
+			if r.quietSince.After(since) {
+				since = r.quietSince
+			}
+			live := connected && !r.waitingSince.IsZero()
+			failing := now.Sub(r.failingSince)
+			switch {
+			case live && now.Sub(since) >= r.quietFor:
 				r.healthyLocked()
+			case failing <= r.cfg.MaxRecovery:
+			case live && failing <= r.cfg.MaxRecovery+r.quietFor:
+			default:
+				fatal = r.giveUpLocked(r.lastClass, errDisconnectedOrStalled(connected), failing)
 			}
 		}
-		r.mu.Unlock()
-
 		if fatal != nil {
+			// Under the lock, so the consume loop either sees the give-up
+			// before admitting a handler or has admitted it already.
 			giveUp(fatal)
+			r.mu.Unlock()
 			return
 		}
+		r.mu.Unlock()
 	}
 }
 
@@ -476,6 +507,9 @@ func (r *runner) healthy() {
 func (r *runner) healthyLocked() {
 	if r.failingSince.IsZero() {
 		return
+	}
+	if r.cfg.onHealthy != nil {
+		r.cfg.onHealthy()
 	}
 	r.log.Info("consume recovered",
 		"failing_for", time.Since(r.failingSince).Round(time.Millisecond), "errors", r.failures)

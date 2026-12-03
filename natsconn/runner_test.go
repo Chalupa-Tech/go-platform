@@ -166,6 +166,7 @@ type harness struct {
 	done     chan error
 	cancel   context.CancelFunc
 	recreate atomic.Int64
+	healthy  atomic.Int64
 }
 
 func newHarness(t *testing.T, ts *testServer, mutate func(*RunnerConfig)) *harness {
@@ -201,6 +202,7 @@ func newHarness(t *testing.T, ts *testServer, mutate func(*RunnerConfig)) *harne
 	}
 	cfg.onError = h.rec.hook
 	cfg.onRecreate = func() { h.recreate.Add(1) }
+	cfg.onHealthy = func() { h.healthy.Add(1) }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
@@ -430,14 +432,23 @@ func TestRunnerConfigValidation(t *testing.T) {
 		"no handler":                 {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}},
 		"heartbeat too short":        {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}, Handler: func(context.Context, jetstream.Msg) {}, PullHeartbeat: 100 * time.Millisecond},
 		"heartbeat over half expiry": {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}, Handler: func(context.Context, jetstream.Msg) {}, PullHeartbeat: time.Second, PullExpiry: time.Second},
+		"ack none":                   {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", AckPolicy: jetstream.AckNonePolicy}, Handler: func(context.Context, jetstream.Msg) {}},
+		"ack all":                    {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", AckPolicy: jetstream.AckAllPolicy}, Handler: func(context.Context, jetstream.Msg) {}},
 		"bad backoff":                {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}, Handler: func(context.Context, jetstream.Msg) {}, BackoffInitial: time.Second, BackoffMax: time.Millisecond},
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {
-			if err := Run(ctx, nil, cfg); err == nil {
+			if err := cfg.applyDefaults(); err == nil {
 				t.Fatal("want a config error")
 			}
 		})
+	}
+	ok := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d"}, Handler: func(context.Context, jetstream.Msg) {}}
+	if err := ok.applyDefaults(); err != nil {
+		t.Fatalf("valid config refused: %v", err)
+	}
+	if err := Run(ctx, nil, ok); err == nil {
+		t.Fatal("Run with no JetStream context: want an error")
 	}
 }
 
@@ -760,4 +771,78 @@ func TestRunnerNoHandlerAfterCancel(t *testing.T) {
 	if n := handled.Load(); n != 1 {
 		t.Fatalf("%d handlers ran, want 1: handlers started after cancel", n)
 	}
+}
+
+// A recovery that succeeds close to the deadline on an idle stream is not
+// failed for lack of time to prove it: the verdict is awaited for one quiet
+// interval past MaxRecovery. Here MaxRecovery (1s) is shorter than the quiet
+// interval (2s), so the stream is idle and no message can end the failure.
+func TestRunnerIdleRecoveryNearDeadline(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, func(c *RunnerConfig) { c.MaxRecovery = time.Second })
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// Purge first, so the recreated consumer (DeliverAll) has nothing to
+	// replay and no delivery can end the failure.
+	stream, err := h.js.Stream(ctx, testStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Purge(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.js.DeleteConsumer(ctx, testStream, testConsumer); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, func() bool { return h.recreate.Load() == 1 }, "recreation")
+	time.Sleep(4 * time.Second)
+	select {
+	case err := <-h.done:
+		h.done <- err
+		h.rec.log(t)
+		t.Fatalf("runner gave up on a recovered, idle consumer: %v", err)
+	default:
+	}
+	if h.healthy.Load() == 0 {
+		t.Fatal("the idle recovery was never judged healthy")
+	}
+	h.publish(1)
+	h.waitFor(2, 5*time.Second)
+}
+
+// While a handler runs no Next is waiting, so an outage during the handler
+// cannot be judged over by a quiet interval that elapses before the handler
+// returns.
+func TestRunnerHandlerIsNotAHealthyPull(t *testing.T) {
+	ts := startTestServer(t)
+	release := make(chan struct{})
+	var hp atomic.Pointer[harness]
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = func(ctx context.Context, msg jetstream.Msg) {
+			<-release
+			_ = msg.Ack()
+			hp.Load().got.Add(1)
+		}
+	})
+	hp.Store(h)
+	h.publish(1)
+	time.Sleep(200 * time.Millisecond) // the handler is now blocked
+
+	id, err := h.conn.GetClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.current().DisconnectClientByID(id); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, func() bool { return h.rec.count(ClassTransient) == 1 }, "outage counted")
+	time.Sleep(3 * time.Second) // longer than the 2s quiet interval
+	if n := h.healthy.Load(); n != 0 {
+		t.Fatalf("judged healthy %d times while the handler was still running", n)
+	}
+	close(release)
+	h.waitFor(1, 5*time.Second)
 }
