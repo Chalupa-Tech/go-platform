@@ -11,6 +11,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrorClass is how the runner treats an error from the message iterator.
@@ -280,6 +281,10 @@ func (r *runner) consume(ctx, hctx context.Context) error {
 		r.mu.Unlock()
 
 		msg, err := iter.Next(jetstream.NextContext(ctx))
+		sctx, span := hctx, trace.SpanFromContext(context.Background())
+		if err == nil { // span first, so nothing runs between admission and the handler
+			sctx, span = StartProcess(hctx, r.cfg.Destination, msg.Headers())
+		}
 
 		// Decide under the lock the watcher gives up under: either the
 		// give-up came first and no handler starts (a message taken at that
@@ -298,7 +303,7 @@ func (r *runner) consume(ctx, hctx context.Context) error {
 				r.healthyLocked()
 			}
 			r.mu.Unlock()
-			r.handle(hctx, msg)
+			r.handle(sctx, span, msg)
 			continue
 		}
 		r.mu.Unlock()
@@ -525,8 +530,7 @@ func (r *runner) healthyLocked() {
 	r.backoff.reset()
 }
 
-func (r *runner) handle(ctx context.Context, msg jetstream.Msg) {
-	ctx, span := StartProcess(ctx, r.cfg.Destination, msg.Headers())
+func (r *runner) handle(ctx context.Context, span trace.Span, msg jetstream.Msg) {
 	defer span.End()
 	r.cfg.Handler(ctx, msg)
 }
