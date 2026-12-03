@@ -107,3 +107,32 @@ func TestConnectedOnNil(t *testing.T) {
 		t.Fatal("nil Conn reports connected")
 	}
 }
+
+// A closed connection's late callback must not zero the gauge of the
+// connection that replaced it under the same name.
+func TestRetiredConnectionCannotTouchGauge(t *testing.T) {
+	ts := startTestServer(t)
+	name := t.Name()
+	m := connMetricsFor(name)
+
+	old, err := Connect(nats.DefaultURL, name, discardLogger(), nats.InProcessServer(ts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gaugeMu.Lock()
+	oldOwner := gaugeOwners[name]
+	gaugeMu.Unlock()
+	old.Close()
+
+	repl, err := Connect(nats.DefaultURL, name, discardLogger(), nats.InProcessServer(ts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(repl.Close)
+	waitUntil(t, time.Second, func() bool { return testutil.ToFloat64(m.connected) == 1 }, "gauge 1")
+
+	oldOwner.update(old.Conn, m) // the old connection's delayed close callback
+	if g := testutil.ToFloat64(m.connected); g != 1 {
+		t.Fatalf("gauge = %v after a retired connection's callback, want 1", g)
+	}
+}

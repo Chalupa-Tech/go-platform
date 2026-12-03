@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/Chalupa-Tech/go-platform/telemetry"
 	openbao "github.com/openbao/openbao/api/v2"
@@ -25,6 +26,7 @@ type Client struct {
 	kubeRole     string // empty when using static token auth
 	kubeAuthPath string
 	tokenPath    string
+	authMu       sync.Mutex // serializes re-logins
 }
 
 // Config holds the configuration for creating a vault client.
@@ -102,8 +104,8 @@ func New(cfg Config) (*Client, error) {
 
 	if cfg.KubeRole != "" {
 		// The SDK picks up BAO_TOKEN or VAULT_TOKEN from the environment.
-		// With Kubernetes auth only the login's token may be used, even when
-		// that login fails.
+		// With Kubernetes auth only a login's token may be used, even when
+		// the first login fails.
 		raw.ClearToken()
 		if err := c.authenticate(); err != nil {
 			// Non-fatal: log and continue. First vault operation will trigger re-auth.
@@ -128,17 +130,23 @@ func New(cfg Config) (*Client, error) {
 }
 
 // authenticate performs K8s auth and sets the client token.
+// The login goes out on a private copy of the client with no token, so it
+// never carries a stale or ambient token, and requests running meanwhile keep
+// the current one. The shared token changes only after a successful login.
 func (c *Client) authenticate() error {
 	jwt, err := os.ReadFile(c.tokenPath)
 	if err != nil {
 		return fmt.Errorf("reading service account token: %w", err)
 	}
 
-	// Log in without the old token, which may be the expired one.
-	c.client.ClearToken()
+	login, err := c.client.Clone()
+	if err != nil {
+		return fmt.Errorf("k8s login: cloning client: %w", err)
+	}
+	login.ClearToken()
 
 	path := fmt.Sprintf("auth/%s/login", c.kubeAuthPath)
-	resp, err := c.client.Logical().Write(path, map[string]interface{}{
+	resp, err := login.Logical().Write(path, map[string]interface{}{
 		"role": c.kubeRole,
 		"jwt":  string(jwt),
 	})
@@ -167,17 +175,25 @@ func is403(err error) bool {
 
 // withReauth runs fn, and if it returns a 403, re-authenticates and retries once.
 // Only applies when using K8s auth (kubeRole is set).
+// Re-logins are serialized: a caller whose 403 came with a token that another
+// caller has since replaced retries with the new token instead of logging in.
 func (c *Client) withReauth(op string, fn func() error) error {
+	used := c.client.Token()
 	err := fn()
 	if err == nil || c.kubeRole == "" || !is403(err) {
 		return err
 	}
 
-	c.logger.Info("vault token expired, re-authenticating", "operation", op)
-	if authErr := c.authenticate(); authErr != nil {
-		return fmt.Errorf("%s failed (re-auth also failed: %w): %w", op, authErr, err)
+	c.authMu.Lock()
+	if c.client.Token() == used {
+		c.logger.Info("vault token expired, re-authenticating", "operation", op)
+		if authErr := c.authenticate(); authErr != nil {
+			c.authMu.Unlock()
+			return fmt.Errorf("%s failed (re-auth also failed: %w): %w", op, authErr, err)
+		}
+		c.logger.Info("vault re-authentication successful")
 	}
-	c.logger.Info("vault re-authentication successful")
+	c.authMu.Unlock()
 
 	return fn()
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -37,8 +38,8 @@ var (
 	// longer than RunnerConfig.MaxRecovery.
 	ErrRecoveryTimeout = errors.New("natsconn: consume did not recover in time")
 
-	// errDisconnected is the failure recorded for an interval spent
-	// disconnected, during which the iterator itself reports nothing.
+	// errDisconnected is the failure recorded for an outage, during which
+	// the iterator itself reports nothing.
 	errDisconnected = errors.New("natsconn: disconnected from NATS")
 )
 
@@ -157,13 +158,24 @@ func (c *RunnerConfig) applyDefaults() error {
 //     CreateOrUpdateConsumer and opens a new iterator, counted in
 //     natsconn_consumer_recreations_total;
 //   - a closed connection returns ErrConnClosed at once;
-//   - while the connection is down the iterator reports nothing, so Run checks
-//     the connection every max(PullExpiry, 4*PullHeartbeat) and counts each
-//     disconnected interval as a transient failure;
-//   - failing for longer than MaxRecovery returns ErrRecoveryTimeout. Failing
-//     ends with a delivered message, or with an interval connected throughout
-//     and no error (an idle but healthy pull); recreating the consumer alone
-//     does not end it.
+//   - while the connection is down the iterator blocks quietly and resumes on
+//     its own after the reconnect, so a watcher checks the connection on a
+//     short tick instead: each outage it sees (down now, or a reconnect since
+//     the last tick) is counted once as a transient failure;
+//   - failing for longer than MaxRecovery returns ErrRecoveryTimeout, enforced
+//     by the watcher during waits, pauses and consumer recreation too.
+//     Failing ends with a delivered message, or with an interval of
+//     max(PullExpiry, 4*PullHeartbeat) connected throughout with no error,
+//     reconnect or recreation in it (an idle but healthy pull: a dead pull
+//     reports missed heartbeats within that interval). Recreating the
+//     consumer alone does not end it.
+//
+// One Next call is in flight at a time and is never interrupted except at
+// shutdown: the iterator's reconnect handling is per call in nats.go, and
+// splitting a disconnect and its reconnect across calls leaves it stalled.
+//
+// The handler runs with ctx, not with the runner's give-up signal, so a
+// message being handled when Run gives up is finished first.
 //
 // A failure is logged when it starts, when its class changes, and when
 // consumption recovers; not once per attempt.
@@ -183,25 +195,59 @@ func Run(ctx context.Context, js jetstream.JetStream, cfg RunnerConfig) error {
 		// An interval this long, connected throughout with no error, shows
 		// the pull is healthy: it is longer than the two missed heartbeats
 		// that end a dead iterator.
-		checkEvery: max(cfg.PullExpiry, 4*cfg.PullHeartbeat),
+		quietFor: max(cfg.PullExpiry, 4*cfg.PullHeartbeat),
+		tick:     min(max(cfg.MaxRecovery/10, 50*time.Millisecond), time.Second),
 	}
 	return r.run(ctx)
 }
 
 type runner struct {
-	cfg        RunnerConfig
-	js         jetstream.JetStream
-	log        *slog.Logger
-	metrics    runnerMetrics
-	backoff    *backoff
-	checkEvery time.Duration
+	cfg      RunnerConfig
+	js       jetstream.JetStream
+	log      *slog.Logger
+	metrics  runnerMetrics
+	quietFor time.Duration
+	tick     time.Duration
 
+	// mu guards the failure state, shared by the consume loop and the watcher.
+	mu           sync.Mutex
+	backoff      *backoff
 	failingSince time.Time  // zero while healthy
 	lastClass    ErrorClass // class last logged in this failure
 	failures     int        // errors in this failure
+	quietSince   time.Time  // last error, reconnect or recreation
+	inOutage     bool       // the watcher has counted the current outage
 }
 
-func (r *runner) run(ctx context.Context) error {
+func (r *runner) run(parent context.Context) error {
+	ctx, giveUp := context.WithCancelCause(parent)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.watch(ctx, giveUp)
+	}()
+
+	err := r.consume(ctx, parent)
+	giveUp(nil)
+	wg.Wait()
+
+	if parent.Err() != nil {
+		r.log.Info("consume runner stopping", "reason", parent.Err())
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return nil
+}
+
+// consume reads until ctx ends (it returns nil) or a failure is fatal.
+// Handlers get hctx, which ends only with the caller's context.
+func (r *runner) consume(ctx, hctx context.Context) error {
 	iter, err := r.open(ctx, false)
 	if err != nil || iter == nil {
 		return err
@@ -210,36 +256,14 @@ func (r *runner) run(ctx context.Context) error {
 	r.log.Info("consume runner started")
 
 	for {
-		// Next waits at most checkEvery, so a stall the iterator does not
-		// report (it blocks quietly while the connection is down) is still
-		// counted against MaxRecovery.
-		nc := r.js.Conn()
-		reconnects := nc.Stats().Reconnects
-		wctx, cancel := context.WithTimeout(ctx, r.checkEvery)
-		msg, err := iter.Next(jetstream.NextContext(wctx))
-		cancel()
+		msg, err := iter.Next(jetstream.NextContext(ctx))
 		if err == nil {
 			r.healthy()
-			r.handle(ctx, msg)
+			r.handle(hctx, msg)
 			continue
 		}
 		if ctx.Err() != nil {
-			r.log.Info("consume runner stopping", "reason", ctx.Err())
 			return nil
-		}
-		if wctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
-			switch {
-			case !nc.IsConnected():
-				if fatal := r.fail(ClassTransient, errDisconnected); fatal != nil {
-					return fatal
-				}
-			case nc.Stats().Reconnects == reconnects:
-				// Connected through a whole interval longer than two
-				// heartbeats, with none missed: the pull is healthy, only idle.
-				r.healthy()
-			}
-			// Reconnected during the interval: judge the next one.
-			continue
 		}
 
 		class := classify(err)
@@ -255,24 +279,90 @@ func (r *runner) run(ctx context.Context) error {
 			iter = next
 			continue
 		}
-		if !sleep(ctx, r.backoff.next()) {
+		if !sleep(ctx, r.nextBackoff()) {
 			return nil
 		}
 	}
+}
+
+// watch counts outages the iterator does not report, enforces MaxRecovery
+// while the consume loop is blocked, and ends a failure after a quiet,
+// connected interval.
+func (r *runner) watch(ctx context.Context, giveUp context.CancelCauseFunc) {
+	nc := r.js.Conn()
+	seen := nc.Stats().Reconnects
+	t := time.NewTicker(r.tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		reconnects := nc.Stats().Reconnects
+		connected := nc.IsConnected()
+		now := time.Now()
+
+		r.mu.Lock()
+		var fatal error
+		switch {
+		case !connected:
+			r.quietSince = now
+			if !r.inOutage {
+				r.inOutage = true
+				fatal = r.failLocked(ClassTransient, errDisconnected, now)
+			}
+		case reconnects != seen:
+			// Back up, but it went down since the last tick: count the outage
+			// if this is the first sight of it.
+			r.quietSince = now
+			if !r.inOutage {
+				fatal = r.failLocked(ClassTransient, errDisconnected, now)
+			}
+			r.inOutage = false
+		default:
+			r.inOutage = false
+		}
+		seen = reconnects
+
+		if fatal == nil && !r.failingSince.IsZero() {
+			if failing := now.Sub(r.failingSince); failing > r.cfg.MaxRecovery {
+				fatal = r.giveUpLocked(r.lastClass, errDisconnectedOrStalled(connected), failing)
+			} else if connected && now.Sub(r.quietSince) >= r.quietFor {
+				r.healthyLocked()
+			}
+		}
+		r.mu.Unlock()
+
+		if fatal != nil {
+			giveUp(fatal)
+			return
+		}
+	}
+}
+
+func errDisconnectedOrStalled(connected bool) error {
+	if connected {
+		return errors.New("natsconn: no delivery or healthy interval since the failure began")
+	}
+	return errDisconnected
 }
 
 // open applies the consumer configuration and opens an iterator, retrying
 // with backoff. recreate marks a recovery from a terminal error: it pauses
 // first and is counted. It returns a nil iterator and nil error when ctx ends.
 func (r *runner) open(ctx context.Context, recreate bool) (jetstream.MessagesContext, error) {
-	for {
-		if recreate || r.failures > 0 {
-			if !sleep(ctx, r.backoff.next()) {
+	for attempt := 0; ; attempt++ {
+		if recreate || attempt > 0 {
+			if !sleep(ctx, r.nextBackoff()) {
 				return nil, nil
 			}
 		}
 		iter, err := r.tryOpen(ctx)
 		if err == nil {
+			r.mu.Lock()
+			r.quietSince = time.Now()
+			r.mu.Unlock()
 			if recreate {
 				r.metrics.recreation.Inc()
 				if r.cfg.onRecreate != nil {
@@ -315,13 +405,26 @@ func (r *runner) tryOpen(ctx context.Context) (jetstream.MessagesContext, error)
 	return iter, nil
 }
 
+func (r *runner) nextBackoff() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.backoff.next()
+}
+
 // fail records one error and returns a non-nil error when Run must return.
 func (r *runner) fail(class ErrorClass, err error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	r.quietSince = now
+	return r.failLocked(class, err, now)
+}
+
+func (r *runner) failLocked(class ErrorClass, err error, now time.Time) error {
 	r.metrics.errors[class].Inc()
 	if r.cfg.onError != nil {
 		r.cfg.onError(class, err)
 	}
-	now := time.Now()
 	if r.failingSince.IsZero() {
 		r.failingSince = now
 	}
@@ -332,9 +435,7 @@ func (r *runner) fail(class ErrorClass, err error) error {
 		return fmt.Errorf("%w: %w", ErrConnClosed, err)
 	}
 	if failing := now.Sub(r.failingSince); failing > r.cfg.MaxRecovery {
-		r.log.Error("consume did not recover", "error", err, "class", class,
-			"failing_for", failing.Round(time.Millisecond), "errors", r.failures)
-		return fmt.Errorf("%w after %s: %w", ErrRecoveryTimeout, failing.Round(time.Millisecond), err)
+		return r.giveUpLocked(class, err, failing)
 	}
 	if r.failures == 1 || class != r.lastClass {
 		r.log.Warn("consume failing, retrying", "error", err, "class", class)
@@ -343,8 +444,20 @@ func (r *runner) fail(class ErrorClass, err error) error {
 	return nil
 }
 
+func (r *runner) giveUpLocked(class ErrorClass, err error, failing time.Duration) error {
+	r.log.Error("consume did not recover", "error", err, "class", class,
+		"failing_for", failing.Round(time.Millisecond), "errors", r.failures)
+	return fmt.Errorf("%w after %s: %w", ErrRecoveryTimeout, failing.Round(time.Millisecond), err)
+}
+
 // healthy ends a failure, if one is under way.
 func (r *runner) healthy() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.healthyLocked()
+}
+
+func (r *runner) healthyLocked() {
 	if r.failingSince.IsZero() {
 		return
 	}

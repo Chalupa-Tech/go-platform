@@ -1,6 +1,9 @@
 package natsconn
 
 import (
+	"sync"
+
+	"github.com/nats-io/nats.go"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -64,4 +67,37 @@ func runnerMetricsFor(consumer string) runnerMetrics {
 		m.errors[c] = consumeErrorsTotal.WithLabelValues(consumer, string(c))
 	}
 	return m
+}
+
+// The connected gauge is shared by every connection with the same name, and
+// a closed connection's callbacks can still run after its replacement is up.
+// Each Connect claims the gauge; updates from an older claim are dropped. The
+// read of the connection state and the write happen under one lock, so a
+// stale read cannot overwrite a newer one.
+var (
+	gaugeMu     sync.Mutex
+	gaugeOwners = map[string]*gaugeOwner{}
+)
+
+type gaugeOwner struct{ name string }
+
+func claimGauge(name string) *gaugeOwner {
+	o := &gaugeOwner{name: name}
+	gaugeMu.Lock()
+	gaugeOwners[name] = o
+	gaugeMu.Unlock()
+	return o
+}
+
+func (o *gaugeOwner) update(nc *nats.Conn, m connMetrics) {
+	gaugeMu.Lock()
+	defer gaugeMu.Unlock()
+	if gaugeOwners[o.name] != o {
+		return
+	}
+	if nc.IsConnected() {
+		m.connected.Set(1)
+	} else {
+		m.connected.Set(0)
+	}
 }

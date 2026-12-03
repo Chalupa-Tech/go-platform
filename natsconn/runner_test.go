@@ -573,8 +573,9 @@ func TestRunnerConsumerLostWhileAway(t *testing.T) {
 }
 
 // While the server is down the iterator reports nothing (it blocks quietly
-// through the reconnect), so Run must still give up after MaxRecovery instead
-// of waiting forever. Fails on a runner that only counts iterator errors.
+// through the reconnect), so Run must still give up after about MaxRecovery
+// instead of waiting forever. Fails on a runner that only counts iterator
+// errors.
 func TestRunnerGivesUpWhileDisconnected(t *testing.T) {
 	ts := startTestServer(t)
 	h := newHarness(t, ts, func(c *RunnerConfig) { c.MaxRecovery = time.Second })
@@ -582,12 +583,16 @@ func TestRunnerGivesUpWhileDisconnected(t *testing.T) {
 	h.waitFor(1, 5*time.Second)
 
 	ts.stop()
+	start := time.Now()
 	select {
 	case err := <-h.done:
 		h.done <- err
 		h.rec.log(t)
 		if !errors.Is(err, ErrRecoveryTimeout) {
 			t.Fatalf("runner error = %v, want ErrRecoveryTimeout", err)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("runner gave up after %s, want about MaxRecovery (1s)", d)
 		}
 	case <-time.After(10 * time.Second):
 		h.rec.log(t)
@@ -596,7 +601,7 @@ func TestRunnerGivesUpWhileDisconnected(t *testing.T) {
 	h.assertBounded()
 }
 
-// An idle but healthy pull after a recovery (a whole check interval,
+// An idle but healthy pull after a recovery (a whole quiet interval,
 // connected, no missed heartbeat) ends the failure, so a later loss starts a
 // fresh MaxRecovery budget. A second loss inside one interval continues the
 // same failure: the iterator gives no earlier sign that the new pull is good.
@@ -630,5 +635,73 @@ func TestRunnerIdleHealthResetsBudget(t *testing.T) {
 	}
 	h.publish(1)
 	h.waitFor(2, 5*time.Second)
+	h.assertBounded()
+}
+
+// An outage longer than the quiet interval (2s here) resumes delivery on the
+// same iterator after the reconnect, with no consumer recreation: Run never
+// splits a disconnect and its reconnect across two Next calls.
+func TestRunnerResumesAfterLongOutage(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, nil)
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	ts.stop()
+	time.Sleep(3 * time.Second)
+	ts.start()
+	waitUntil(t, 10*time.Second, h.conn.Connected, "reconnect")
+
+	start := time.Now()
+	h.publish(1)
+	h.waitFor(2, 5*time.Second)
+	h.rec.log(t)
+	t.Logf("delivered %s after the reconnect", time.Since(start).Round(time.Millisecond))
+	if n := h.recreate.Load(); n != 0 {
+		t.Fatalf("consumer recreated %d times; the iterator should resume by itself", n)
+	}
+	if n := h.rec.count(ClassTransient); n != 1 {
+		t.Fatalf("outage counted %d times, want once", n)
+	}
+	h.assertBounded()
+}
+
+// A connection that keeps dropping and coming back between the watcher's
+// ticks is never quiet for a whole interval, so the failure runs on and Run
+// gives up after MaxRecovery.
+func TestRunnerGivesUpOnFlappingConnection(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, func(c *RunnerConfig) { c.MaxRecovery = time.Second })
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
+			if id, err := h.conn.GetClientID(); err == nil {
+				if srv := ts.current(); srv != nil {
+					_ = srv.DisconnectClientByID(id)
+				}
+			}
+		}
+	}()
+
+	select {
+	case err := <-h.done:
+		h.done <- err
+		h.rec.log(t)
+		if !errors.Is(err, ErrRecoveryTimeout) {
+			t.Fatalf("runner error = %v, want ErrRecoveryTimeout", err)
+		}
+	case <-time.After(10 * time.Second):
+		h.rec.log(t)
+		t.Fatal("runner never gave up on a flapping connection")
+	}
 	h.assertBounded()
 }

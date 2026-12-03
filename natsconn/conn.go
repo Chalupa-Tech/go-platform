@@ -24,7 +24,6 @@ package natsconn
 import (
 	"fmt"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -67,18 +66,8 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	logger = logger.With("nats_conn", name)
 	m := connMetricsFor(name)
 
-	// The read and the write happen under one lock, so a stale read at start
-	// cannot overwrite a callback's newer state.
-	var mu sync.Mutex
-	update := func(nc *nats.Conn) {
-		mu.Lock()
-		defer mu.Unlock()
-		if nc.IsConnected() {
-			m.connected.Set(1)
-		} else {
-			m.connected.Set(0)
-		}
-	}
+	owner := claimGauge(name)
+	update := func(nc *nats.Conn) { owner.update(nc, m) }
 
 	all := []nats.Option{
 		nats.Name(name),

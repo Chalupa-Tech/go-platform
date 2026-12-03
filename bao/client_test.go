@@ -371,8 +371,8 @@ func TestNew_KubeLoginFailureIsNotFatal(t *testing.T) {
 	}
 }
 
-// Review finding: with Kubernetes auth, a token from the environment is never
-// used, even when the first login fails.
+// With Kubernetes auth, a token from the environment is never used, even
+// when the first login fails.
 func TestKubeAuthIgnoresEnvironmentToken(t *testing.T) {
 	t.Setenv("VAULT_TOKEN", "ambient")
 	t.Setenv("BAO_TOKEN", "ambient")
@@ -399,7 +399,7 @@ func TestKubeAuthIgnoresEnvironmentToken(t *testing.T) {
 	}
 }
 
-// Review finding: a re-login does not send the expired token.
+// A re-login does not send the expired token.
 func TestReloginSendsNoToken(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
@@ -428,5 +428,82 @@ func TestReloginSendsNoToken(t *testing.T) {
 		if tok != "" {
 			t.Fatalf("login %d sent token %q", i+1, tok)
 		}
+	}
+}
+
+// A 403 on one request (a policy denial, say) must not take
+// the working token away from other requests when the re-login fails.
+func TestFailedReloginKeepsWorkingToken(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logins := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
+		logins++
+		if logins > 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "good"}})
+	})
+	mux.HandleFunc("/v1/secret/data/app/denied", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+	})
+	mux.HandleFunc("/v1/secret/data/app/allowed", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Vault-Token") != "good" {
+			w.WriteHeader(http.StatusForbidden)
+			json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{"data": map[string]interface{}{"k": "v"}}})
+	})
+	srv := newFakeServer(mux)
+	c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: tokenFile, Logger: slog.Default(), transport: srv})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.ReadSecret("secret/data/app/denied"); err == nil {
+		t.Fatal("denied read succeeded")
+	}
+	if _, err := c.ReadSecret("secret/data/app/allowed"); err != nil {
+		t.Fatalf("allowed read after a failed re-login: %v", err)
+	}
+}
+
+// A caller whose 403 came with a token another caller has
+// since replaced retries with the new token and does not log in again.
+func TestReauthReusesTokenRefreshedByAnotherCaller(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logins := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
+		logins++
+		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "first"}})
+	})
+	srv := newFakeServer(mux)
+	c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: tokenFile, Logger: slog.Default(), transport: srv})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	calls := 0
+	err = c.withReauth("test", func() error {
+		calls++
+		if calls == 1 {
+			c.client.SetToken("refreshed-elsewhere")
+			return fmt.Errorf("vault: Code: 403. permission denied")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("withReauth: %v", err)
+	}
+	if logins != 1 || calls != 2 {
+		t.Fatalf("logins=%d calls=%d, want 1 (only New's) and 2", logins, calls)
 	}
 }
