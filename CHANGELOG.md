@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Tags up to v0.3.0 keep the old path; an importer switches path when it moves to v0.4.0.
 - The `telemetry` package moves from the module root to `github.com/Chalupa-Tech/go-platform/telemetry`, beside the new packages.
   Its API is unchanged apart from the addition below: an importer changes the import path and nothing else.
+- Requires nats.go v1.53.0, whose message iterators remove their connection-status listeners when stopped (v1.49.0 kept one per iterator); services on v1.42 or v1.49 move up when they import this version.
+  v1.53.0 is the newest release that builds with Go 1.25.
 - Importers' module graphs now include the NATS client, the NATS server (a test dependency of `natsconn`) and the OpenBao API client, whichever packages they import.
   A binary links only the packages it imports.
 

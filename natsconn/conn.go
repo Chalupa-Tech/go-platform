@@ -1,11 +1,30 @@
 // Package natsconn connects a service to NATS with the settings every service
 // needs, carries trace context on message headers, and runs a durable pull
 // consumer that recovers from the failures seen in production.
+//
+// # Why Run reads with Messages() and not Consume()
+//
+// Consume() keeps going when its consumer disappears and resumes if someone
+// recreates it, but nothing recreates it: a deleted consumer stays deleted and
+// the callback goes quiet, with the cause visible only to an error handler.
+// Run must recreate the consumer, count each failure and exit after a bounded
+// time, which is a sequential decision over each error. A Messages() iterator
+// returns every error from Next on the runner's own goroutine, so one loop
+// classes it, sleeps, recreates the consumer and enforces MaxRecovery, and the
+// handler runs on that goroutine too, one message at a time, as the
+// hand-written loops in go-market-store and go-notify do today.
+//
+// The cost of Messages() is the failure that loop had: after "consumer
+// deleted" a stopped iterator returns ErrMsgIteratorClosed at once, forever
+// (TestHandWrittenLoopSpinsAfterDelete reproduces it at about 10,000 calls in
+// 7ms). Run never calls Next on an iterator after a terminal error, and it
+// pauses after every error.
 package natsconn
 
 import (
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -48,7 +67,12 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	logger = logger.With("nats_conn", name)
 	m := connMetricsFor(name)
 
+	// The read and the write happen under one lock, so a stale read at start
+	// cannot overwrite a callback's newer state.
+	var mu sync.Mutex
 	update := func(nc *nats.Conn) {
+		mu.Lock()
+		defer mu.Unlock()
 		if nc.IsConnected() {
 			m.connected.Set(1)
 		} else {

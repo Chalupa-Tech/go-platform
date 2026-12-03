@@ -571,3 +571,64 @@ func TestRunnerConsumerLostWhileAway(t *testing.T) {
 	}
 	h.assertBounded()
 }
+
+// While the server is down the iterator reports nothing (it blocks quietly
+// through the reconnect), so Run must still give up after MaxRecovery instead
+// of waiting forever. Fails on a runner that only counts iterator errors.
+func TestRunnerGivesUpWhileDisconnected(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, func(c *RunnerConfig) { c.MaxRecovery = time.Second })
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	ts.stop()
+	select {
+	case err := <-h.done:
+		h.done <- err
+		h.rec.log(t)
+		if !errors.Is(err, ErrRecoveryTimeout) {
+			t.Fatalf("runner error = %v, want ErrRecoveryTimeout", err)
+		}
+	case <-time.After(10 * time.Second):
+		h.rec.log(t)
+		t.Fatal("runner stayed blocked with the server down")
+	}
+	h.assertBounded()
+}
+
+// An idle but healthy pull after a recovery (a whole check interval,
+// connected, no missed heartbeat) ends the failure, so a later loss starts a
+// fresh MaxRecovery budget. A second loss inside one interval continues the
+// same failure: the iterator gives no earlier sign that the new pull is good.
+func TestRunnerIdleHealthResetsBudget(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, func(c *RunnerConfig) { c.MaxRecovery = time.Second })
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	deleteAndWait := func(want int64) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := h.js.DeleteConsumer(ctx, testStream, testConsumer); err != nil {
+			t.Fatalf("delete consumer: %v", err)
+		}
+		waitUntil(t, 5*time.Second, func() bool { return h.recreate.Load() >= want }, "recreation")
+	}
+	deleteAndWait(1)
+	// Idle, connected and with heartbeats for longer than one check interval
+	// (PullExpiry 2s) and longer than MaxRecovery.
+	time.Sleep(3 * time.Second)
+	deleteAndWait(2)
+
+	select {
+	case err := <-h.done:
+		h.done <- err
+		h.rec.log(t)
+		t.Fatalf("runner returned %v after a second, separate loss", err)
+	default:
+	}
+	h.publish(1)
+	h.waitFor(2, 5*time.Second)
+	h.assertBounded()
+}

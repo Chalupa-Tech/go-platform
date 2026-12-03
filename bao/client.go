@@ -101,6 +101,10 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	if cfg.KubeRole != "" {
+		// The SDK picks up BAO_TOKEN or VAULT_TOKEN from the environment.
+		// With Kubernetes auth only the login's token may be used, even when
+		// that login fails.
+		raw.ClearToken()
 		if err := c.authenticate(); err != nil {
 			// Non-fatal: log and continue. First vault operation will trigger re-auth.
 			logger.Warn("initial vault auth failed, will retry on first operation", "error", err)
@@ -129,6 +133,9 @@ func (c *Client) authenticate() error {
 	if err != nil {
 		return fmt.Errorf("reading service account token: %w", err)
 	}
+
+	// Log in without the old token, which may be the expired one.
+	c.client.ClearToken()
 
 	path := fmt.Sprintf("auth/%s/login", c.kubeAuthPath)
 	resp, err := c.client.Logical().Write(path, map[string]interface{}{

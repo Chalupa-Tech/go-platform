@@ -370,3 +370,63 @@ func TestNew_KubeLoginFailureIsNotFatal(t *testing.T) {
 		t.Fatalf("New with a failing login: %v", err)
 	}
 }
+
+// Review finding: with Kubernetes auth, a token from the environment is never
+// used, even when the first login fails.
+func TestKubeAuthIgnoresEnvironmentToken(t *testing.T) {
+	t.Setenv("VAULT_TOKEN", "ambient")
+	t.Setenv("BAO_TOKEN", "ambient")
+	var sawAmbient bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Vault-Token") == "ambient" {
+			sawAmbient = true
+		}
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+	})
+	srv := newFakeServer(mux)
+	c, err := New(Config{Address: srv.URL, KubeRole: "app-role",
+		TokenPath: filepath.Join(t.TempDir(), "missing"), Logger: slog.Default(), transport: srv})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.ReadSecret("secret/data/app/config"); err == nil {
+		t.Fatal("read succeeded without a login")
+	}
+	if sawAmbient {
+		t.Fatal("the environment token was sent")
+	}
+}
+
+// Review finding: a re-login does not send the expired token.
+func TestReloginSendsNoToken(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var loginTokens []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
+		loginTokens = append(loginTokens, r.Header.Get("X-Vault-Token"))
+		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "expired"}})
+	})
+	mux.HandleFunc("/v1/secret/data/app/config", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+	})
+	srv := newFakeServer(mux)
+	c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: tokenFile, Logger: slog.Default(), transport: srv})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, _ = c.ReadSecret("secret/data/app/config")
+	if len(loginTokens) != 2 {
+		t.Fatalf("logins = %d, want 2", len(loginTokens))
+	}
+	for i, tok := range loginTokens {
+		if tok != "" {
+			t.Fatalf("login %d sent token %q", i+1, tok)
+		}
+	}
+}

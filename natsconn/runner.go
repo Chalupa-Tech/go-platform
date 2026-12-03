@@ -36,6 +36,10 @@ var (
 	// ErrRecoveryTimeout is returned by Run when it has failed to consume for
 	// longer than RunnerConfig.MaxRecovery.
 	ErrRecoveryTimeout = errors.New("natsconn: consume did not recover in time")
+
+	// errDisconnected is the failure recorded for an interval spent
+	// disconnected, during which the iterator itself reports nothing.
+	errDisconnected = errors.New("natsconn: disconnected from NATS")
 )
 
 // Defaults for RunnerConfig fields left zero.
@@ -153,7 +157,13 @@ func (c *RunnerConfig) applyDefaults() error {
 //     CreateOrUpdateConsumer and opens a new iterator, counted in
 //     natsconn_consumer_recreations_total;
 //   - a closed connection returns ErrConnClosed at once;
-//   - failing for longer than MaxRecovery returns ErrRecoveryTimeout.
+//   - while the connection is down the iterator reports nothing, so Run checks
+//     the connection every max(PullExpiry, 4*PullHeartbeat) and counts each
+//     disconnected interval as a transient failure;
+//   - failing for longer than MaxRecovery returns ErrRecoveryTimeout. Failing
+//     ends with a delivered message, or with an interval connected throughout
+//     and no error (an idle but healthy pull); recreating the consumer alone
+//     does not end it.
 //
 // A failure is logged when it starts, when its class changes, and when
 // consumption recovers; not once per attempt.
@@ -170,21 +180,21 @@ func Run(ctx context.Context, js jetstream.JetStream, cfg RunnerConfig) error {
 		log:     cfg.Logger.With("stream", cfg.Stream, "consumer", cfg.name()),
 		metrics: runnerMetricsFor(cfg.name()),
 		backoff: newBackoff(cfg.BackoffInitial, cfg.BackoffMax),
-		// A Next call that blocked this long without error is evidence the
-		// consumer is healthy. It is longer than the two missed heartbeats
-		// that end a dead iterator, so a heartbeat failure never counts.
-		healthyAfter: max(cfg.PullExpiry, 4*cfg.PullHeartbeat),
+		// An interval this long, connected throughout with no error, shows
+		// the pull is healthy: it is longer than the two missed heartbeats
+		// that end a dead iterator.
+		checkEvery: max(cfg.PullExpiry, 4*cfg.PullHeartbeat),
 	}
 	return r.run(ctx)
 }
 
 type runner struct {
-	cfg          RunnerConfig
-	js           jetstream.JetStream
-	log          *slog.Logger
-	metrics      runnerMetrics
-	backoff      *backoff
-	healthyAfter time.Duration
+	cfg        RunnerConfig
+	js         jetstream.JetStream
+	log        *slog.Logger
+	metrics    runnerMetrics
+	backoff    *backoff
+	checkEvery time.Duration
 
 	failingSince time.Time  // zero while healthy
 	lastClass    ErrorClass // class last logged in this failure
@@ -200,8 +210,14 @@ func (r *runner) run(ctx context.Context) error {
 	r.log.Info("consume runner started")
 
 	for {
-		start := time.Now()
-		msg, err := iter.Next(jetstream.NextContext(ctx))
+		// Next waits at most checkEvery, so a stall the iterator does not
+		// report (it blocks quietly while the connection is down) is still
+		// counted against MaxRecovery.
+		nc := r.js.Conn()
+		reconnects := nc.Stats().Reconnects
+		wctx, cancel := context.WithTimeout(ctx, r.checkEvery)
+		msg, err := iter.Next(jetstream.NextContext(wctx))
+		cancel()
 		if err == nil {
 			r.healthy()
 			r.handle(ctx, msg)
@@ -211,8 +227,19 @@ func (r *runner) run(ctx context.Context) error {
 			r.log.Info("consume runner stopping", "reason", ctx.Err())
 			return nil
 		}
-		if time.Since(start) >= r.healthyAfter {
-			r.healthy()
+		if wctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+			switch {
+			case !nc.IsConnected():
+				if fatal := r.fail(ClassTransient, errDisconnected); fatal != nil {
+					return fatal
+				}
+			case nc.Stats().Reconnects == reconnects:
+				// Connected through a whole interval longer than two
+				// heartbeats, with none missed: the pull is healthy, only idle.
+				r.healthy()
+			}
+			// Reconnected during the interval: judge the next one.
+			continue
 		}
 
 		class := classify(err)
