@@ -15,11 +15,29 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
 )
 
+// InitOption configures Init.
+type InitOption func(*initConfig)
+
+type initConfig struct {
+	level slog.Leveler
+}
+
+// WithLogLevel sets the lowest level the global logger writes (default Info).
+// Pass a *slog.LevelVar to change the level while the service runs.
+func WithLogLevel(level slog.Leveler) InitOption {
+	return func(c *initConfig) { c.level = level }
+}
+
 // Init sets up the global logger and OpenTelemetry tracer.
 // It configures slog to use JSON handler and OTel to export traces via OTLP/gRPC.
-func Init(ctx context.Context, serviceName, version string) (shutdown func(), err error) {
+func Init(ctx context.Context, serviceName, version string, opts ...InitOption) (shutdown func(), err error) {
+	var cfg initConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
 	// 1. Configure slog (structured logging with trace context injection)
-	jsonHandler := slog.NewJSONHandler(os.Stdout, nil)
+	jsonHandler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.level})
 	traceAwareHandler := newTraceHandler(jsonHandler)
 	logger := slog.New(traceAwareHandler)
 	logger = logger.With(
