@@ -1,4 +1,4 @@
-module github.com/Chalupa-Tech/go-telemetry
+module github.com/Chalupa-Tech/go-platform
 
 go 1.25.0
 

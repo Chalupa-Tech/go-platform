@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The repository is renamed from `go-telemetry` to `go-platform`, and the module path is now `github.com/Chalupa-Tech/go-platform`.
+  Tags up to v0.3.0 keep the old path; importers switch when they move to v0.4.0.
+- The `telemetry` package moves from the module root to `github.com/Chalupa-Tech/go-platform/telemetry`, beside the new packages.
+  Its API is unchanged: an importer changes the import path and nothing else.
+
 ## [0.3.0] - 2026-04-04
 
 ### Added
