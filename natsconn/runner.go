@@ -165,17 +165,20 @@ func (c *RunnerConfig) applyDefaults() error {
 //   - failing for longer than MaxRecovery returns ErrRecoveryTimeout, enforced
 //     by the watcher during waits, pauses and consumer recreation too.
 //     Failing ends with a delivered message, or with an interval of
-//     max(PullExpiry, 4*PullHeartbeat) connected throughout with no error,
-//     reconnect or recreation in it (an idle but healthy pull: a dead pull
-//     reports missed heartbeats within that interval). Recreating the
-//     consumer alone does not end it.
+//     max(PullExpiry, 4*PullHeartbeat) in which a live iterator waited in
+//     Next, connected throughout, with no error, reconnect or recreation (an
+//     idle but healthy pull: a dead pull reports missed heartbeats within
+//     that interval). Recreating the consumer, or time spent backing off,
+//     does not end it.
 //
 // One Next call is in flight at a time and is never interrupted except at
 // shutdown: the iterator's reconnect handling is per call in nats.go, and
 // splitting a disconnect and its reconnect across calls leaves it stalled.
 //
 // The handler runs with ctx, not with the runner's give-up signal, so a
-// message being handled when Run gives up is finished first.
+// message being handled when Run gives up is finished first. No handler
+// starts once ctx ends or Run gives up; a message taken at that moment is left
+// unacked and redelivered.
 //
 // A failure is logged when it starts, when its class changes, and when
 // consumption recovers; not once per attempt.
@@ -216,6 +219,7 @@ type runner struct {
 	lastClass    ErrorClass // class last logged in this failure
 	failures     int        // errors in this failure
 	quietSince   time.Time  // last error, reconnect or recreation
+	waitingSince time.Time  // since a live iterator has been read without error; zero otherwise
 	inOutage     bool       // the watcher has counted the current outage
 }
 
@@ -256,14 +260,22 @@ func (r *runner) consume(ctx, hctx context.Context) error {
 	r.log.Info("consume runner started")
 
 	for {
+		r.mu.Lock()
+		if r.waitingSince.IsZero() {
+			r.waitingSince = time.Now()
+		}
+		r.mu.Unlock()
+
 		msg, err := iter.Next(jetstream.NextContext(ctx))
+		if ctx.Err() != nil {
+			// A message taken as the context ended is left unacked, for
+			// redelivery: no handler starts after shutdown or give-up.
+			return nil
+		}
 		if err == nil {
 			r.healthy()
 			r.handle(hctx, msg)
 			continue
-		}
-		if ctx.Err() != nil {
-			return nil
 		}
 
 		class := classify(err)
@@ -328,7 +340,10 @@ func (r *runner) watch(ctx context.Context, giveUp context.CancelCauseFunc) {
 		if fatal == nil && !r.failingSince.IsZero() {
 			if failing := now.Sub(r.failingSince); failing > r.cfg.MaxRecovery {
 				fatal = r.giveUpLocked(r.lastClass, errDisconnectedOrStalled(connected), failing)
-			} else if connected && now.Sub(r.quietSince) >= r.quietFor {
+			} else if connected && !r.waitingSince.IsZero() &&
+				now.Sub(r.waitingSince) >= r.quietFor && now.Sub(r.quietSince) >= r.quietFor {
+				// A live iterator has waited in Next for a whole quiet
+				// interval, connected, with nothing going wrong.
 				r.healthyLocked()
 			}
 		}
@@ -417,6 +432,7 @@ func (r *runner) fail(class ErrorClass, err error) error {
 	defer r.mu.Unlock()
 	now := time.Now()
 	r.quietSince = now
+	r.waitingSince = time.Time{}
 	return r.failLocked(class, err, now)
 }
 

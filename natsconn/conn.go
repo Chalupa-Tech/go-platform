@@ -66,7 +66,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	logger = logger.With("nats_conn", name)
 	m := connMetricsFor(name)
 
-	owner := claimGauge(name)
+	owner := newGaugeOwner(name)
 	update := func(nc *nats.Conn) { owner.update(nc, m) }
 
 	all := []nats.Option{
@@ -108,8 +108,10 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 		// unreachable server. nats.go errors do not include the URL.
 		return nil, fmt.Errorf("natsconn: connecting %s: %w", name, err)
 	}
+	// Only now does this connection own the gauge; callbacks before this
+	// point were dropped, and claim samples the current state.
 	// The connect handler logs a successful connect, at start or later.
-	update(nc)
+	owner.claim(nc, m)
 	if !nc.IsConnected() {
 		logger.Warn("nats not reachable yet, retrying in the background")
 	}

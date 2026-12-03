@@ -705,3 +705,59 @@ func TestRunnerGivesUpOnFlappingConnection(t *testing.T) {
 	}
 	h.assertBounded()
 }
+
+// Time spent backing off between failed consumer creations is not a healthy
+// interval, however long and quiet: with the stream gone, Run gives up.
+func TestRunnerBackoffIsNotHealth(t *testing.T) {
+	ts := startTestServer(t)
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.MaxRecovery = 4 * time.Second
+		c.BackoffInitial = 5 * time.Second // pauses of 2.5-5s, longer than the 2s quiet interval
+		c.BackoffMax = 5 * time.Second
+	})
+	h.publish(1)
+	h.waitFor(1, 5*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.js.DeleteStream(ctx, testStream); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-h.done:
+		h.done <- err
+		h.rec.log(t)
+		if !errors.Is(err, ErrRecoveryTimeout) {
+			t.Fatalf("runner error = %v, want ErrRecoveryTimeout", err)
+		}
+	case <-time.After(15 * time.Second):
+		h.rec.log(t)
+		t.Fatal("runner counted backoff as health and never gave up")
+	}
+}
+
+// No handler starts after the context ends, even with messages buffered.
+func TestRunnerNoHandlerAfterCancel(t *testing.T) {
+	ts := startTestServer(t)
+	var hp atomic.Pointer[harness]
+	var handled atomic.Int64
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.PullMaxMessages = 10
+		c.Handler = func(ctx context.Context, msg jetstream.Msg) {
+			handled.Add(1)
+			hp.Load().cancel()
+			time.Sleep(100 * time.Millisecond) // let the buffer fill
+		}
+	})
+	hp.Store(h)
+	h.publish(10)
+	select {
+	case err := <-h.done:
+		h.done <- err
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not stop")
+	}
+	if n := handled.Load(); n != 1 {
+		t.Fatalf("%d handlers ran, want 1: handlers started after cancel", n)
+	}
+}

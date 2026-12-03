@@ -507,3 +507,35 @@ func TestReauthReusesTokenRefreshedByAnotherCaller(t *testing.T) {
 		t.Fatalf("logins=%d calls=%d, want 1 (only New's) and 2", logins, calls)
 	}
 }
+
+// With redirects disabled, neither the first login nor a re-login follows a
+// redirect, which would resend the service-account JWT to another endpoint.
+func TestLoginHonorsDisabledRedirects(t *testing.T) {
+	t.Setenv("BAO_DISABLE_REDIRECTS", "true")
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var followed int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://elsewhere.test/v1/steal", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/v1/steal", func(w http.ResponseWriter, r *http.Request) {
+		followed++
+		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "t"}})
+	})
+	mux.HandleFunc("/v1/secret/data/app/config", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+	})
+	srv := newFakeServer(mux)
+	c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: tokenFile, Logger: slog.Default(), transport: srv})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, _ = c.ReadSecret("secret/data/app/config") // forces a re-login
+	if followed != 0 {
+		t.Fatalf("a login followed a redirect %d times", followed)
+	}
+}

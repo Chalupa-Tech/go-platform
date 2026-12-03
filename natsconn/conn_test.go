@@ -136,3 +136,23 @@ func TestRetiredConnectionCannotTouchGauge(t *testing.T) {
 		t.Fatalf("gauge = %v after a retired connection's callback, want 1", g)
 	}
 }
+
+// A Connect that fails never takes the gauge from the working connection.
+func TestFailedConnectKeepsGaugeOwner(t *testing.T) {
+	ts := startTestServer(t)
+	name := t.Name()
+	m := connMetricsFor(name)
+
+	good, err := Connect(nats.DefaultURL, name, discardLogger(), nats.InProcessServer(ts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, time.Second, func() bool { return testutil.ToFloat64(m.connected) == 1 }, "gauge 1")
+
+	if _, err := Connect("not a url ::", name, discardLogger()); err == nil {
+		t.Fatal("Connect with a bad URL succeeded")
+	}
+
+	good.Close()
+	waitUntil(t, time.Second, func() bool { return testutil.ToFloat64(m.connected) == 0 }, "gauge 0 after the working connection closed")
+}

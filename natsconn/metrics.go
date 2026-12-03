@@ -71,7 +71,8 @@ func runnerMetricsFor(consumer string) runnerMetrics {
 
 // The connected gauge is shared by every connection with the same name, and
 // a closed connection's callbacks can still run after its replacement is up.
-// Each Connect claims the gauge; updates from an older claim are dropped. The
+// A Connect claims the gauge once nats.Connect has succeeded (a failed
+// Connect never takes it); updates from any other owner are dropped. The
 // read of the connection state and the write happen under one lock, so a
 // stale read cannot overwrite a newer one.
 var (
@@ -81,12 +82,14 @@ var (
 
 type gaugeOwner struct{ name string }
 
-func claimGauge(name string) *gaugeOwner {
-	o := &gaugeOwner{name: name}
+func newGaugeOwner(name string) *gaugeOwner { return &gaugeOwner{name: name} }
+
+// claim makes o the gauge's owner and sets the gauge from nc's state.
+func (o *gaugeOwner) claim(nc *nats.Conn, m connMetrics) {
 	gaugeMu.Lock()
-	gaugeOwners[name] = o
-	gaugeMu.Unlock()
-	return o
+	defer gaugeMu.Unlock()
+	gaugeOwners[o.name] = o
+	o.setLocked(nc, m)
 }
 
 func (o *gaugeOwner) update(nc *nats.Conn, m connMetrics) {
@@ -95,6 +98,10 @@ func (o *gaugeOwner) update(nc *nats.Conn, m connMetrics) {
 	if gaugeOwners[o.name] != o {
 		return
 	}
+	o.setLocked(nc, m)
+}
+
+func (o *gaugeOwner) setLocked(nc *nats.Conn, m connMetrics) {
 	if nc.IsConnected() {
 		m.connected.Set(1)
 	} else {

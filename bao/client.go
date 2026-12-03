@@ -26,7 +26,8 @@ type Client struct {
 	kubeRole     string // empty when using static token auth
 	kubeAuthPath string
 	tokenPath    string
-	authMu       sync.Mutex // serializes re-logins
+	config       *openbao.Config // for login clients; Clone drops settings such as DisableRedirects
+	authMu       sync.Mutex      // serializes re-logins
 }
 
 // Config holds the configuration for creating a vault client.
@@ -96,6 +97,7 @@ func New(cfg Config) (*Client, error) {
 
 	c := &Client{
 		client:       raw,
+		config:       vaultCfg,
 		logger:       logger,
 		kubeRole:     cfg.KubeRole,
 		kubeAuthPath: authPath,
@@ -130,7 +132,7 @@ func New(cfg Config) (*Client, error) {
 }
 
 // authenticate performs K8s auth and sets the client token.
-// The login goes out on a private copy of the client with no token, so it
+// The login goes out on a private client with no token, so it
 // never carries a stale or ambient token, and requests running meanwhile keep
 // the current one. The shared token changes only after a successful login.
 func (c *Client) authenticate() error {
@@ -139,9 +141,11 @@ func (c *Client) authenticate() error {
 		return fmt.Errorf("reading service account token: %w", err)
 	}
 
-	login, err := c.client.Clone()
+	// Built from the original configuration, not Clone, which drops
+	// DisableRedirects: a followed redirect would resend the JWT elsewhere.
+	login, err := openbao.NewClient(c.config)
 	if err != nil {
-		return fmt.Errorf("k8s login: cloning client: %w", err)
+		return fmt.Errorf("k8s login: creating client: %w", err)
 	}
 	login.ClearToken()
 
