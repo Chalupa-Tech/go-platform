@@ -55,13 +55,17 @@ func (c *Conn) Connected() bool {
 // and keep the natsconn_connected gauge and natsconn_disconnects_total counter
 // current. opts are applied after the defaults and override them.
 //
-// The URL may hold credentials, so logs show only the redacted server URL.
+// The URL may hold a token or a password: logs show only the server's scheme
+// and host, and a returned error never quotes the URL.
 func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn, error) {
 	if name == "" {
 		return nil, fmt.Errorf("natsconn: connection name is required")
 	}
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if err := checkURLs(url); err != nil {
+		return nil, fmt.Errorf("natsconn: connecting %s: %w", name, err)
 	}
 	logger = logger.With("nats_conn", name)
 	m := connMetricsFor(name)
@@ -76,7 +80,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 		nats.RetryOnFailedConnect(true),
 		nats.ConnectHandler(func(nc *nats.Conn) {
 			update(nc)
-			logger.Info("nats connected", "server", nc.ConnectedUrlRedacted())
+			logger.Info("nats connected", "server", serverAddress(nc.ConnectedUrl()))
 		}),
 		nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
 			update(nc)
@@ -85,7 +89,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
 			update(nc)
-			logger.Info("nats reconnected", "server", nc.ConnectedUrlRedacted())
+			logger.Info("nats reconnected", "server", serverAddress(nc.ConnectedUrl()))
 		}),
 		nats.ClosedHandler(func(nc *nats.Conn) {
 			update(nc)
@@ -105,8 +109,8 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	nc, err := nats.Connect(url, all...)
 	if err != nil {
 		// Under RetryOnFailedConnect this is a configuration error, not an
-		// unreachable server. nats.go errors do not include the URL.
-		return nil, fmt.Errorf("natsconn: connecting %s: %w", name, err)
+		// unreachable server.
+		return nil, fmt.Errorf("natsconn: connecting %s: %w", name, safeConnectError(err))
 	}
 	// Only now does this connection own the gauge; callbacks before this
 	// point were dropped, and claim samples the current state.
