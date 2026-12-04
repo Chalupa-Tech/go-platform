@@ -11,7 +11,7 @@ import (
 // errInvalidURL replaces every error about a server URL. The URL may hold a
 // token or a password, and the parser's own text quotes pieces of it, so none
 // of that text is kept.
-var errInvalidURL = errors.New("invalid server URL (detail withheld: it can hold credentials)")
+var errInvalidURL = errors.New("invalid server URL (detail withheld: it can hold credentials); percent-encode special characters, including @ in a path, and give each server in a list its scheme")
 
 // serverAddress reduces a server URL to scheme://host[:port], the only part
 // that is safe to log. ConnectedUrlRedacted is not enough: it masks a password
