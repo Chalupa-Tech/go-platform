@@ -88,6 +88,10 @@ func TestConnectErrorQuotesNoPartOfTheURL(t *testing.T) {
 		"slash in token":              "nats://s3cret/value@nats.test:4222",
 		"second server of a list":     "nats://nats.test:4222,nats://svcuser:s3cret value@other.test:4222",
 		"no scheme, space in a token": "s3cret value@nats.test:4222",
+		"comma in password":           "nats://svcuser:12345,value@nats.test:4222",
+		"comma in token":              "nats://s3cret,value@nats.test:4222",
+		"comma, no scheme":            "svcuser:12345,value@nats.test:4222",
+		"websocket, slash":            "wss://svcuser:12345/value@nats.test:443",
 	} {
 		t.Run(name, func(t *testing.T) {
 			logs := &logBuffer{}
@@ -129,18 +133,46 @@ func TestSafeConnectError(t *testing.T) {
 }
 
 func TestCheckURLsAccepts(t *testing.T) {
-	for _, list := range []string{
-		nats.DefaultURL,
-		"nats://nats.nats.svc.cluster.local:4222",
-		"nats-0:4222, nats-1:4222",
-		"nats://svcuser:p%40ss@nats.test:4222",
-		"wss://nats.test:443/ws",
-		"nats://[::1]:4222/",
-		"",
+	for _, list := range [][]string{
+		{nats.DefaultURL},
+		{"nats://nats.nats.svc.cluster.local:4222"},
+		{"nats-0:4222", "nats-1:4222"},
+		{"nats://svcuser:p%40ss@nats.test:4222"},
+		{"svcuser:pw@nats-0:4222", "svcuser:pw@nats-1:4222"},
+		{"nats://nats-0:4222", "nats://tok@nats-1:4222"},
+		{"wss://nats.test:443/ws"},
+		{"wss://svcuser:pw@nats.test:443/ws/@tenant?org=@a"},
+		{"wss://nats.test:443/ws/%40tenant"},
+		{"nats://[::1]:4222"},
 	} {
-		if err := checkURLs(list); err != nil {
+		if err := checkURLs(&nats.Options{Servers: list}); err != nil {
 			t.Errorf("checkURLs(%q) = %v", list, err)
 		}
+	}
+}
+
+// Servers set by a caller's option are checked too.
+func TestConnectChecksServersFromOptions(t *testing.T) {
+	for name, opt := range map[string]nats.Option{
+		"Servers": func(o *nats.Options) error {
+			o.Servers = []string{"nats://svcuser:12345/value@nats.test:4222"}
+			return nil
+		},
+		"Url": func(o *nats.Options) error {
+			o.Url = "nats://svcuser:s3cret value@nats.test:4222"
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := Connect(nats.DefaultURL, t.Name(), discardLogger(), opt)
+			if err == nil {
+				c.Close()
+				t.Fatal("Connect accepted a malformed URL")
+			}
+			if !errors.Is(err, errInvalidURL) {
+				t.Errorf("err = %v, want errInvalidURL", err)
+			}
+		})
 	}
 }
 

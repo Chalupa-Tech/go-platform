@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+
+	"github.com/nats-io/nats.go"
 )
 
 // errInvalidURL replaces every error about a server URL. The URL may hold a
@@ -25,28 +27,46 @@ func serverAddress(raw string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-// checkURLs rejects a server list nats.go could not use safely, reading each
-// entry as nats.go does.
-//
-// A password with an unencoded "/", "?" or "#" ends the authority early: the
-// URL parses, with the user name as the host and the rest of the password as the
-// port, and nats.go would then put both into its lookup and dial errors. The
-// "@" left behind gives it away.
-func checkURLs(list string) error {
-	for _, s := range strings.Split(list, ",") {
-		s = strings.TrimSuffix(strings.TrimSpace(s), "/")
-		if s == "" {
-			continue
-		}
-		if !strings.Contains(s, "://") {
+// checkURLs is a nats.Option that rejects a server list nats.go could not use
+// without exposing a credential. Connect applies it last, so it sees the list
+// the caller's options leave.
+func checkURLs(o *nats.Options) error {
+	servers := o.Servers
+	if o.Url != "" {
+		servers = append([]string{o.Url}, servers...)
+	}
+	userBefore := true
+	for i, s := range servers {
+		hasScheme := strings.Contains(s, "://")
+		if !hasScheme {
 			s = "nats://" + s
 		}
 		u, err := url.Parse(s)
-		if err != nil || strings.Contains(u.Path+u.RawQuery+u.Fragment, "@") {
+		if err != nil || misplacedAt(u) {
 			return errInvalidURL
 		}
+		// nats.go splits a list at every comma, so a comma in a password or
+		// token leaves its first half as a server of its own, followed by the
+		// rest with the "@" and no scheme.
+		if i > 0 && !hasScheme && u.User != nil && !userBefore {
+			return errInvalidURL
+		}
+		userBefore = u.User != nil
 	}
 	return nil
+}
+
+// misplacedAt reports an "@" that should have ended the userinfo but is further
+// on. A password with an unencoded "/", "?" or "#" ends the authority early:
+// the URL parses, with the user name as the host and the rest of the password
+// as the port, and nats.go would put both into its lookup and dial errors.
+// A websocket URL has a real path, so one with its userinfo in place is left
+// alone; without userinfo, write an "@" in its path or query as %40.
+func misplacedAt(u *url.URL) bool {
+	if u.User != nil && (u.Scheme == "ws" || u.Scheme == "wss") {
+		return false
+	}
+	return strings.Contains(u.EscapedPath()+u.RawQuery+u.EscapedFragment(), "@")
 }
 
 // safeConnectError returns err, or errInvalidURL in its place when it is a URL

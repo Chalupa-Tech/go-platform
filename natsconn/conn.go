@@ -64,9 +64,6 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if err := checkURLs(url); err != nil {
-		return nil, fmt.Errorf("natsconn: connecting %s: %w", name, err)
-	}
 	logger = logger.With("nats_conn", name)
 	m := connMetricsFor(name)
 
@@ -105,6 +102,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 		}),
 	}
 	all = append(all, opts...)
+	all = append(all, checkURLs)
 
 	nc, err := nats.Connect(url, all...)
 	if err != nil {
