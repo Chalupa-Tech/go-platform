@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-03
+
+### Fixed
+- `natsconn.Connect` logs only a server's scheme and host on connect and reconnect.
+  Before, a token URL (`nats://token@host`) was logged in clear.
+- `natsconn.Connect` no longer returns a URL parser's text, which quotes pieces of the URL, and it now rejects a server list that shows a credential split apart: an `@` left in a path, query or fragment (an unencoded `/`, `?` or `#`; a websocket URL with its userinfo in place is exempt), or a comma that cut a password or token in two.
+- `telemetry.NewServer` gives a client 5 seconds to send a request's headers.
+- `bao.New` accepts a `unix://` address again, for reads, writes and Kubernetes login.
+
 ## [0.4.0] - 2026-12-03
 
 ### Changed

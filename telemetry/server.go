@@ -3,9 +3,14 @@ package telemetry
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+// readHeaderTimeout is how long a client has to send a request's headers, so an
+// unauthenticated client cannot hold half-sent requests open on the admin port.
+const readHeaderTimeout = 5 * time.Second
 
 // ServerOption configures a Server.
 type ServerOption func(*Server)
@@ -18,10 +23,11 @@ type Server struct {
 }
 
 // NewServer creates an admin server with /healthz, /readyz, and /metrics routes.
+// It closes a connection whose request headers take longer than 5 seconds.
 func NewServer(addr string, opts ...ServerOption) *Server {
 	mux := http.NewServeMux()
 	s := &Server{
-		srv: &http.Server{Addr: addr},
+		srv: &http.Server{Addr: addr, ReadHeaderTimeout: readHeaderTimeout},
 		mux: mux,
 	}
 	for _, opt := range opts {

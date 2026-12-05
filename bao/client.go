@@ -75,6 +75,10 @@ func New(cfg Config) (*Client, error) {
 		vaultCfg.HttpClient.Transport = cfg.transport
 	}
 
+	if err := dialUnixSocket(vaultCfg); err != nil {
+		return nil, fmt.Errorf("creating vault client: %w", err)
+	}
+
 	// Wrap the Vault HTTP client transport for OTel span propagation.
 	if vaultCfg.HttpClient != nil {
 		vaultCfg.HttpClient.Transport = telemetry.Transport(vaultCfg.HttpClient.Transport)
@@ -129,6 +133,29 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	return c, nil
+}
+
+// dialUnixSocket handles a unix:// address (from Config, VAULT_ADDR or the
+// agent address) before the transport is wrapped. The SDK sets a socket up by
+// editing the concrete *http.Transport, and does so again for every client made
+// from the configuration, the login client included; neither works on a wrapped
+// transport. So the dialer is set here once, and the address is replaced with
+// the one the SDK would itself send requests to.
+func dialUnixSocket(cfg *openbao.Config) error {
+	address := cfg.Address
+	if cfg.AgentAddress != "" {
+		address = cfg.AgentAddress
+	}
+	if !strings.HasPrefix(address, "unix://") {
+		return nil
+	}
+	u, err := cfg.ParseAddress(address)
+	if err != nil {
+		return err
+	}
+	cfg.Address = u.String()
+	cfg.AgentAddress = ""
+	return nil
 }
 
 // authenticate performs K8s auth and sets the client token.
