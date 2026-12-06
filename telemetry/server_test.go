@@ -38,14 +38,14 @@ func TestServerClosesAHalfSentRequest(t *testing.T) {
 		t.Fatalf("ReadHeaderTimeout = %v, want 5s", s.srv.ReadHeaderTimeout)
 	}
 	l := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
-	go s.srv.Serve(l)
-	t.Cleanup(func() { s.srv.Close() })
+	go func() { _ = s.srv.Serve(l) }()
+	t.Cleanup(func() { _ = s.srv.Close() })
 
 	client, server := net.Pipe()
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() { _ = client.Close() })
 	l.conns <- server
 	start := time.Now()
-	client.SetDeadline(start.Add(15 * time.Second))
+	_ = client.SetDeadline(start.Add(15 * time.Second))
 	if _, err := client.Write([]byte("GET /healthz HTTP/1.1\r\nHost: admin\r\n")); err != nil {
 		t.Fatal(err)
 	}

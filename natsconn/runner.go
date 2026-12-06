@@ -508,13 +508,6 @@ func (r *runner) giveUpLocked(class ErrorClass, err error, failing time.Duration
 	return fmt.Errorf("%w after %s: %w", ErrRecoveryTimeout, failing.Round(time.Millisecond), err)
 }
 
-// healthy ends a failure, if one is under way.
-func (r *runner) healthy() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.healthyLocked()
-}
-
 func (r *runner) healthyLocked() {
 	if r.failingSince.IsZero() {
 		return

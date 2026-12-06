@@ -210,7 +210,9 @@ func newHarness(t *testing.T, ts *testServer, mutate func(*RunnerConfig)) *harne
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-h.done:
+		case err := <-h.done:
+			// Only that the runner stopped matters here; its stop error is not asserted.
+			_ = err
 		case <-time.After(5 * time.Second):
 			t.Error("runner did not stop after cancel")
 		}
