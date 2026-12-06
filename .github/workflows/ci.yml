@@ -12,4 +12,4 @@ on:
 
 jobs:
   ci:
-    uses: Chalupa-Tech/chalupa-infra/.github/workflows/go-ci-reusable.yml@session-352/platform-phase-108-go-ci-follow-through
+    uses: Chalupa-Tech/chalupa-infra/.github/workflows/go-ci-reusable.yml@main
