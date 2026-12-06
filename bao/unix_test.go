@@ -19,7 +19,7 @@ func socketPath(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return filepath.Join(dir, "s")
 }
 
@@ -28,7 +28,7 @@ func cleanBaoEnv(t *testing.T) {
 	for _, name := range []string{"ADDR", "AGENT_ADDR", "TOKEN", "HTTP_PROXY", "PROXY_ADDR"} {
 		// Unset, not empty: an empty BAO_ variable still hides the VAULT_ one.
 		t.Setenv("BAO_"+name, "")
-		os.Unsetenv("BAO_" + name)
+		_ = os.Unsetenv("BAO_" + name)
 		t.Setenv("VAULT_"+name, "")
 	}
 	t.Setenv("BAO_MAX_RETRIES", "0")
@@ -88,18 +88,18 @@ func TestUnixSocketLoginReadWrite(t *testing.T) {
 	mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
 		logins++
 		revoked = false
-		json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": "issued"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": "issued"}})
 	})
 	mux.HandleFunc("/v1/secret/data/app", func(w http.ResponseWriter, r *http.Request) {
 		if revoked || r.Header.Get("X-Vault-Token") != "issued" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"data": map[string]any{"key": "v"}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"data": map[string]any{"key": "v"}}})
 	})
 	srv := &http.Server{Handler: mux}
-	go srv.Serve(l)
-	t.Cleanup(func() { srv.Close() })
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
 
 	c, err := New(Config{Address: "unix://" + path, KubeRole: "svc", TokenPath: jwtFile(t), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {

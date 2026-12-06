@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (platform phase-108)
+
+- `.github/workflows/ci.yml` is a short caller of `chalupa-infra/.github/workflows/go-ci-reusable.yml` instead of a copied file.
+  CI now also runs `go test -race`, golangci-lint and the Conventional Commits PR-title check, and passes only `GH_PAT` to the shared workflow.
+
 ## [0.4.1] - 2026-12-03
 
 ### Fixed

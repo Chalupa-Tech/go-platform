@@ -46,12 +46,12 @@ func newTestServer(t *testing.T, secrets map[string]map[string]interface{}) *fak
 			data, ok := secrets[path]
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
-				json.NewEncoder(w).Encode(map[string]interface{}{
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
 					"errors": []string{"no secret at path"},
 				})
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]interface{}{
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"data": map[string]interface{}{
 					"data":     data,
 					"metadata": map[string]interface{}{"version": 1},
@@ -67,7 +67,7 @@ func newTestServer(t *testing.T, secrets map[string]map[string]interface{}) *fak
 				return
 			}
 			secrets[path] = body.Data
-			json.NewEncoder(w).Encode(map[string]interface{}{
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"data": map[string]interface{}{
 					"version": 1,
 				},
@@ -199,13 +199,13 @@ func TestReadSecret_ReauthOn403(t *testing.T) {
 		if callCount == 1 {
 			// First call: 403 (expired token).
 			w.WriteHeader(http.StatusForbidden)
-			json.NewEncoder(w).Encode(map[string]interface{}{
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"errors": []string{"permission denied"},
 			})
 			return
 		}
 		// Subsequent calls: success.
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": map[string]interface{}{
 				"data":     map[string]interface{}{"key": "value"},
 				"metadata": map[string]interface{}{"version": 1},
@@ -292,7 +292,7 @@ func TestReadSecret_ReloginOn403WithKubeAuth(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"auth": map[string]interface{}{"client_token": fmt.Sprintf("token-%d", logins)},
 		})
 	})
@@ -301,10 +301,10 @@ func TestReadSecret_ReloginOn403WithKubeAuth(t *testing.T) {
 		// The token from the first login has expired; the second is good.
 		if r.Header.Get("X-Vault-Token") != "token-2" {
 			w.WriteHeader(http.StatusForbidden)
-			json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": map[string]interface{}{"data": map[string]interface{}{"key": "value"}},
 		})
 	})
@@ -340,12 +340,12 @@ func TestReadSecret_SecondForbiddenIsReturned(t *testing.T) {
 	var reads int
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "t"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "t"}})
 	})
 	mux.HandleFunc("/v1/secret/data/app/config", func(w http.ResponseWriter, r *http.Request) {
 		reads++
 		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
 	})
 	srv := newFakeServer(mux)
 	defer srv.Close()
@@ -383,7 +383,7 @@ func TestKubeAuthIgnoresEnvironmentToken(t *testing.T) {
 			sawAmbient = true
 		}
 		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
 	})
 	srv := newFakeServer(mux)
 	c, err := New(Config{Address: srv.URL, KubeRole: "app-role",
@@ -409,11 +409,11 @@ func TestReloginSendsNoToken(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
 		loginTokens = append(loginTokens, r.Header.Get("X-Vault-Token"))
-		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "expired"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "expired"}})
 	})
 	mux.HandleFunc("/v1/secret/data/app/config", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
 	})
 	srv := newFakeServer(mux)
 	c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: tokenFile, Logger: slog.Default(), transport: srv})
@@ -446,19 +446,19 @@ func TestFailedReloginKeepsWorkingToken(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "good"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "good"}})
 	})
 	mux.HandleFunc("/v1/secret/data/app/denied", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
 	})
 	mux.HandleFunc("/v1/secret/data/app/allowed", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Vault-Token") != "good" {
 			w.WriteHeader(http.StatusForbidden)
-			json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{"data": map[string]interface{}{"k": "v"}}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{"data": map[string]interface{}{"k": "v"}}})
 	})
 	srv := newFakeServer(mux)
 	c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: tokenFile, Logger: slog.Default(), transport: srv})
@@ -484,7 +484,7 @@ func TestReauthReusesTokenRefreshedByAnotherCaller(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
 		logins++
-		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "first"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "first"}})
 	})
 	srv := newFakeServer(mux)
 	c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: tokenFile, Logger: slog.Default(), transport: srv})
@@ -523,11 +523,11 @@ func TestLoginHonorsDisabledRedirects(t *testing.T) {
 	})
 	mux.HandleFunc("/v1/steal", func(w http.ResponseWriter, r *http.Request) {
 		followed++
-		json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "t"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "t"}})
 	})
 	mux.HandleFunc("/v1/secret/data/app/config", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
 	})
 	srv := newFakeServer(mux)
 	c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: tokenFile, Logger: slog.Default(), transport: srv})

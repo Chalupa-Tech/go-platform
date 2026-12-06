@@ -120,7 +120,8 @@ func TestConnectErrorQuotesNoPartOfTheURL(t *testing.T) {
 }
 
 func TestSafeConnectError(t *testing.T) {
-	_, parseErr := url.Parse("nats://u:s3cret value@host")
+	// The space makes the URL invalid on purpose: the error must not quote it.
+	_, parseErr := url.Parse("nats://u:s3cret value@host") //nolint:staticcheck // SA1007
 	if parseErr == nil {
 		t.Fatal("want a parse error")
 	}
