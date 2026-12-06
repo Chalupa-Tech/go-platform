@@ -1,6 +1,9 @@
 name: CI
 
 # The jobs live in chalupa-infra/.github/workflows/go-ci-reusable.yml.
+# No secret is passed: the module has no private dependency, and the reusable's
+# private-module setup (which writes a token into git config) must not run here.
+# A private dependency would add `secrets: { GH_PAT: ${{ secrets.GH_PAT }} }`.
 # `types` includes `edited` so the PR-title gate re-runs when a title changes.
 on:
   pull_request:
@@ -10,5 +13,3 @@ on:
 jobs:
   ci:
     uses: Chalupa-Tech/chalupa-infra/.github/workflows/go-ci-reusable.yml@session-352/platform-phase-108-go-ci-follow-through
-    secrets:
-      GH_PAT: ${{ secrets.GH_PAT }}
