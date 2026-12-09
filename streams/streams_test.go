@@ -11,8 +11,10 @@ import (
 // The expected configs are written out field by field, copied from the
 // service definitions on 2026-12-03 (go-schwab-auth and go-notify
 // internal/.../StreamConfig, go-schwab-feed internal/feed/publisher.go,
-// go-event-feed internal/publisher/publisher.go). A change here changes a
-// live stream: it is not a refactor.
+// go-event-feed internal/publisher/publisher.go; FINRA and LISTINGS on
+// 2026-12-09 from go-event-feed internal/finra/message.go and
+// internal/listings/message.go). A change here changes a live stream: it is
+// not a refactor.
 func TestStreamConfigsMatchServices(t *testing.T) {
 	cases := []struct {
 		name string
@@ -40,6 +42,24 @@ func TestStreamConfigsMatchServices(t *testing.T) {
 			Retention:  jetstream.LimitsPolicy,
 			MaxAge:     7 * 24 * time.Hour,
 			MaxBytes:   128 * 1024 * 1024,
+			Duplicates: 2 * time.Minute,
+			Replicas:   3,
+		}},
+		{"FINRA", FinraConfig(3), jetstream.StreamConfig{
+			Name:       "FINRA",
+			Subjects:   []string{"finra.>"},
+			Retention:  jetstream.WorkQueuePolicy,
+			MaxBytes:   256 * 1024 * 1024,
+			Discard:    jetstream.DiscardNew,
+			Duplicates: 2 * time.Minute,
+			Replicas:   3,
+		}},
+		{"LISTINGS", ListingsConfig(3), jetstream.StreamConfig{
+			Name:       "LISTINGS",
+			Subjects:   []string{"listings.>"},
+			Retention:  jetstream.WorkQueuePolicy,
+			MaxBytes:   128 * 1024 * 1024,
+			Discard:    jetstream.DiscardNew,
 			Duplicates: 2 * time.Minute,
 			Replicas:   3,
 		}},

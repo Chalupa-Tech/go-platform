@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+### Added (market-data phase-29)
+
+- `natsconn.Run` has a batch mode: set `RunnerConfig.BatchHandler` instead of `Handler` and it receives up to `BatchSize` messages at a time (default 500), handed over when the batch is full or `BatchLinger` (default 100ms) after its first message.
+  It is for a consumer whose cost is a round trip per message: one call can write a batch in one transaction and send its acks without waiting.
+  The consume loop is unchanged, so every recovery behaviour of `Run` holds in batch mode; a batch is admitted under the same rule as a single message, and `Run` returns only after an admitted batch has finished.
+  `Consumer.MaxAckPending` must be 0, -1 or at least `BatchSize`, and `PullMaxMessages` defaults to `BatchSize`.
+  With more than one message unacked, a redelivered message can arrive after later ones: a handler that needs one message handled after another must not rely on delivery order.
+- `natsconn.StartProcessBatch` starts one `process <destination>` span for a batch: a root span linked to each message's publisher trace, with `messaging.batch.message_count`.
+- `streams` holds the FINRA and LISTINGS stream definitions (`FinraConfig`, `ListingsConfig`), their subjects and the names of go-market-store's durable consumers on them, moved unchanged from go-event-feed.
+
+### Fixed (market-data phase-29)
+
+- `natsconn.Run` reads the limits of the consumer as the server returns it on every open: a pull size left to its default is capped at the effective `MaxRequestBatch`, and a pull size or `PullExpiry` the caller set above the server's limit, or (in batch mode) an effective `MaxAckPending` below `BatchSize`, stops `Run` with a configuration error.
+  Before, a server or account `max_request_batch` below 500 made the server refuse every pull, and nothing was consumed.
+- The watcher stops `Run` with `ErrConnClosed` as soon as the connection is closed for good, rather than counting it as an outage until `MaxRecovery`.
+
 ### Changed (platform phase-108)
 
 - `.github/workflows/ci.yml` is a short caller of `chalupa-infra/.github/workflows/go-ci-reusable.yml` instead of a copied file.

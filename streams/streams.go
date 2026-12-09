@@ -116,6 +116,74 @@ func EventSubject(source, eventType string) string {
 	return SubjectEvents + "." + source + "." + eventType
 }
 
+// FINRA: FINRA short-interest rows published by go-event-feed and consumed
+// by go-market-store. Kept apart from EVENTS so FINRA's rows stay separable
+// for a purge under its terms.
+const (
+	Finra           = "FINRA"
+	FinraMaxBytes   = 256 * 1024 * 1024 // 256 MiB
+	FinraDuplicates = 2 * time.Minute
+	// FinraAll matches every FINRA subject.
+	FinraAll = "finra.>"
+
+	// SubjectFinraShortInterest carries one message per row.
+	SubjectFinraShortInterest = "finra.short_interest"
+
+	// FinraConsumer is go-market-store's durable consumer on FINRA.
+	FinraConsumer = "market-store-finra"
+)
+
+// FinraConfig is the FINRA stream definition. Rows leave when the consumer
+// acknowledges them (WorkQueue) and nothing ages out: go-event-feed records a
+// date as published when the stream accepts its rows, so a row dropped by age
+// before it was stored would leave a silent gap. With DiscardNew a full
+// stream refuses publishes, so a slow consumer slows the producer instead of
+// losing rows.
+func FinraConfig(replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:       Finra,
+		Subjects:   []string{FinraAll},
+		Retention:  jetstream.WorkQueuePolicy,
+		MaxBytes:   FinraMaxBytes,
+		Discard:    jetstream.DiscardNew,
+		Duplicates: FinraDuplicates,
+		Replicas:   replicas,
+	}
+}
+
+// LISTINGS: the daily snapshot of listed US securities, published by
+// go-event-feed and consumed by go-market-store. Kept apart from EVENTS and
+// FINRA so each source's rows stay separable under its terms.
+const (
+	Listings           = "LISTINGS"
+	ListingsMaxBytes   = 128 * 1024 * 1024 // 128 MiB
+	ListingsDuplicates = 2 * time.Minute
+	// ListingsAll matches every listings subject.
+	ListingsAll = "listings.>"
+
+	// SubjectListingsRow carries one listed row of one source.
+	SubjectListingsRow = "listings.row"
+	// SubjectListingsRun carries the message that closes a run.
+	SubjectListingsRun = "listings.run"
+
+	// ListingsConsumer is go-market-store's durable consumer on LISTINGS.
+	ListingsConsumer = "market-store-listings"
+)
+
+// ListingsConfig is the LISTINGS stream definition, with the same retention
+// and discard rules as FinraConfig for the same reasons.
+func ListingsConfig(replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:       Listings,
+		Subjects:   []string{ListingsAll},
+		Retention:  jetstream.WorkQueuePolicy,
+		MaxBytes:   ListingsMaxBytes,
+		Discard:    jetstream.DiscardNew,
+		Duplicates: ListingsDuplicates,
+		Replicas:   replicas,
+	}
+}
+
 // Wildcard matches every subject one or more tokens below subject:
 // Wildcard(SubjectQuote) is "market.quote.>".
 func Wildcard(subject string) string { return subject + ".>" }

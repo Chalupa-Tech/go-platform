@@ -51,6 +51,8 @@ const (
 	DefaultBackoffMax     = 10 * time.Second
 	DefaultPullExpiry     = 30 * time.Second
 	DefaultPullHeartbeat  = 5 * time.Second
+	DefaultBatchSize      = 500
+	DefaultBatchLinger    = 100 * time.Millisecond
 )
 
 // RunnerConfig configures Run.
@@ -68,9 +70,34 @@ type RunnerConfig struct {
 	// stops has been counted as delivered by the server: with a finite
 	// MaxDeliver, one on its last attempt is not redelivered.
 	Consumer jetstream.ConsumerConfig
-	// Handler processes one message and acks, naks or terms it. Required.
-	// ctx carries the publisher's trace context and the runner's process span.
+	// Handler processes one message and acks, naks or terms it. ctx carries
+	// the publisher's trace context and the runner's process span. Exactly
+	// one of Handler and BatchHandler is set.
 	Handler func(ctx context.Context, msg jetstream.Msg)
+
+	// BatchHandler, set instead of Handler, receives up to BatchSize
+	// messages at a time, in the order they were delivered, and acks, naks
+	// or terms each of them. ctx carries the runner's process span for the
+	// batch, linked to each message's publisher trace.
+	//
+	// Use it when each message costs a round trip to a database: one call
+	// can write a batch in one transaction, and its acks are sent without
+	// waiting. With more than one message unacked, delivery order is not
+	// handling order across failures: a redelivered message can arrive
+	// after later ones, and two processes on one durable each get part of
+	// the stream. A handler that needs one message handled after others
+	// must not rely on delivery order. A batch holds one delivery per
+	// stream sequence, but a message can come again in a later batch
+	// (at-least-once), so the handler must be idempotent.
+	BatchHandler func(ctx context.Context, msgs []jetstream.Msg)
+	// BatchSize is the most messages in one BatchHandler call. Default 500.
+	// Consumer.MaxAckPending must be 0 (the server's default), -1, or at
+	// least BatchSize: the server delivers no more unacked messages than
+	// that, so a smaller value would never fill a batch.
+	BatchSize int
+	// BatchLinger is how long a batch waits for more messages after its
+	// first one arrives before it is handed over. Default 100ms.
+	BatchLinger time.Duration
 
 	// Destination names the process span ("process <Destination>").
 	// Default: Stream. Keep it low-cardinality: not a per-symbol subject.
@@ -87,7 +114,7 @@ type RunnerConfig struct {
 	BackoffMax     time.Duration
 
 	// PullMaxMessages is the number of messages buffered in the client.
-	// Zero keeps the nats.go default.
+	// Zero keeps the nats.go default, or BatchSize with a BatchHandler.
 	PullMaxMessages int
 	// PullExpiry and PullHeartbeat set the pull request's lifetime and idle
 	// heartbeat. Two missed heartbeats end the iterator with ErrNoHeartbeat,
@@ -96,6 +123,9 @@ type RunnerConfig struct {
 	// most half the expiry.
 	PullExpiry    time.Duration
 	PullHeartbeat time.Duration
+
+	// pullDerived: PullMaxMessages was set from BatchSize, not by the caller.
+	pullDerived bool
 
 	// Test hooks.
 	onError    func(ErrorClass, error)
@@ -110,6 +140,29 @@ func (c *RunnerConfig) name() string {
 	return c.Consumer.Name
 }
 
+func (c *RunnerConfig) applyBatchDefaults() error {
+	if c.BatchSize < 0 || c.BatchLinger < 0 {
+		return fmt.Errorf("natsconn: BatchSize %d and BatchLinger %s must not be negative", c.BatchSize, c.BatchLinger)
+	}
+	if c.BatchSize == 0 {
+		c.BatchSize = DefaultBatchSize
+	}
+	if c.BatchLinger == 0 {
+		c.BatchLinger = DefaultBatchLinger
+	}
+	if c.Consumer.MaxDeliver > 0 {
+		// A message waiting in a batch spends its ack wait, so it can be
+		// delivered again before its handler runs: a finite budget could run
+		// out before the message is ever handled.
+		return fmt.Errorf("natsconn: Consumer.MaxDeliver %d: batch mode needs unlimited deliveries", c.Consumer.MaxDeliver)
+	}
+	if c.PullMaxMessages <= 0 {
+		c.PullMaxMessages = c.BatchSize
+		c.pullDerived = true
+	}
+	return nil
+}
+
 func (c *RunnerConfig) applyDefaults() error {
 	if c.Stream == "" {
 		return errors.New("natsconn: RunnerConfig.Stream is required")
@@ -117,8 +170,13 @@ func (c *RunnerConfig) applyDefaults() error {
 	if c.name() == "" {
 		return errors.New("natsconn: RunnerConfig.Consumer needs Durable or Name")
 	}
-	if c.Handler == nil {
-		return errors.New("natsconn: RunnerConfig.Handler is required")
+	if (c.Handler == nil) == (c.BatchHandler == nil) {
+		return errors.New("natsconn: RunnerConfig needs exactly one of Handler and BatchHandler")
+	}
+	if c.BatchHandler != nil {
+		if err := c.applyBatchDefaults(); err != nil {
+			return err
+		}
 	}
 	if c.Consumer.AckPolicy != jetstream.AckExplicitPolicy {
 		// A message buffered in the client when Run stops is left unacked so
@@ -152,6 +210,19 @@ func (c *RunnerConfig) applyDefaults() error {
 	if c.PullHeartbeat < 500*time.Millisecond || c.PullHeartbeat > 30*time.Second {
 		// nats.go refuses an idle heartbeat outside this range.
 		return fmt.Errorf("natsconn: PullHeartbeat %s must be within 500ms-30s", c.PullHeartbeat)
+	}
+	// The caller's own consumer limits, by the rule tryOpen applies to the
+	// limits the server returns on every open.
+	batchSize := 0
+	if c.BatchHandler != nil {
+		batchSize = c.BatchSize
+	}
+	pull, err := pullSize(c.PullMaxMessages, c.pullDerived, c.PullExpiry, batchSize, &jetstream.ConsumerInfo{Config: c.Consumer})
+	if err != nil {
+		return fmt.Errorf("natsconn: %w", err)
+	}
+	if c.PullMaxMessages > 0 {
+		c.PullMaxMessages = pull
 	}
 	if c.PullHeartbeat*2 > c.PullExpiry {
 		return fmt.Errorf("natsconn: PullHeartbeat %s must be under half of PullExpiry %s", c.PullHeartbeat, c.PullExpiry)
@@ -198,6 +269,13 @@ func (c *RunnerConfig) applyDefaults() error {
 //
 // A failure is logged when it starts, when its class changes, and when
 // consumption recovers; not once per attempt.
+//
+// With a BatchHandler the loop above is unchanged: it hands each message to
+// a batcher instead of a handler, and the batcher hands a batch over when it
+// holds BatchSize messages or BatchLinger after its first message. A batch
+// is admitted under the same rule as a single message: none starts once ctx
+// ends or Run gives up, its messages are then left unacked for redelivery,
+// and Run returns only after an admitted batch has finished.
 func Run(ctx context.Context, js jetstream.JetStream, cfg RunnerConfig) error {
 	if err := cfg.applyDefaults(); err != nil {
 		return err
@@ -207,6 +285,7 @@ func Run(ctx context.Context, js jetstream.JetStream, cfg RunnerConfig) error {
 	}
 	r := &runner{
 		cfg:     cfg,
+		batched: cfg.BatchHandler != nil,
 		js:      js,
 		log:     cfg.Logger.With("stream", cfg.Stream, "consumer", cfg.name()),
 		metrics: runnerMetricsFor(cfg.name()),
@@ -227,6 +306,11 @@ type runner struct {
 	metrics  runnerMetrics
 	quietFor time.Duration
 	tick     time.Duration
+	batched  bool
+	// parent is the caller's context; halt ends the derived one. Every fatal
+	// decision calls halt under mu, so admitLocked sees it at once.
+	parent context.Context
+	halt   context.CancelCauseFunc
 
 	// mu guards the failure state, shared by the consume loop and the watcher.
 	mu           sync.Mutex
@@ -241,6 +325,7 @@ type runner struct {
 
 func (r *runner) run(parent context.Context) error {
 	ctx, giveUp := context.WithCancelCause(parent)
+	r.parent, r.halt = parent, giveUp
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -248,7 +333,24 @@ func (r *runner) run(parent context.Context) error {
 		r.watch(ctx, giveUp)
 	}()
 
-	err := r.consume(ctx, parent)
+	var batches chan jetstream.Msg
+	if r.batched {
+		batches = make(chan jetstream.Msg, r.cfg.BatchSize)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.batch(ctx, parent, batches)
+		}()
+	}
+
+	// stop gives up under the lock the batcher admits under, so no batch
+	// starts once consume has returned, even before its iterator is stopped.
+	stop := func() {
+		r.mu.Lock()
+		giveUp(nil)
+		r.mu.Unlock()
+	}
+	err := r.consume(ctx, parent, batches, stop)
 	giveUp(nil)
 	wg.Wait()
 
@@ -266,13 +368,17 @@ func (r *runner) run(parent context.Context) error {
 }
 
 // consume reads until ctx ends (it returns nil) or a failure is fatal.
-// Handlers get hctx, which ends only with the caller's context.
-func (r *runner) consume(ctx, hctx context.Context) error {
+// Handlers get hctx, which ends only with the caller's context. In batch mode
+// each message goes to batches instead of a handler. stop runs as consume
+// returns, before its iterator is stopped.
+func (r *runner) consume(ctx, hctx context.Context, batches chan<- jetstream.Msg, stop func()) error {
+	defer stop()
 	iter, err := r.open(ctx, false)
 	if err != nil || iter == nil {
 		return err
 	}
 	defer func() { iter.Stop() }()
+	defer stop() // before the iterator is stopped
 	r.log.Info("consume runner started")
 
 	for {
@@ -282,7 +388,7 @@ func (r *runner) consume(ctx, hctx context.Context) error {
 
 		msg, err := iter.Next(jetstream.NextContext(ctx))
 		sctx, span := hctx, trace.SpanFromContext(context.Background())
-		if err == nil { // span first, so nothing runs between admission and the handler
+		if err == nil && !r.batched { // span first, so nothing runs between admission and the handler
 			sctx, span = StartProcess(hctx, r.cfg.Destination, msg.Headers())
 		}
 
@@ -292,7 +398,7 @@ func (r *runner) consume(ctx, hctx context.Context) error {
 		// admitted and runs to the end with the caller's context.
 		r.mu.Lock()
 		r.waitingSince = time.Time{}
-		if ctx.Err() != nil {
+		if !r.admitLocked(ctx) {
 			r.mu.Unlock()
 			return nil
 		}
@@ -303,6 +409,14 @@ func (r *runner) consume(ctx, hctx context.Context) error {
 				r.healthyLocked()
 			}
 			r.mu.Unlock()
+			if r.batched {
+				select {
+				case batches <- msg:
+				case <-ctx.Done():
+					return nil
+				}
+				continue
+			}
 			r.handle(sctx, span, msg)
 			continue
 		}
@@ -348,6 +462,11 @@ func (r *runner) watch(ctx context.Context, giveUp context.CancelCauseFunc) {
 		r.mu.Lock()
 		var fatal error
 		switch {
+		case nc.IsClosed():
+			// Closed for good. The consume loop would see this in Next, but it
+			// may be blocked handing a message to a busy batch: decide here, so
+			// no further batch is admitted on a connection that cannot ack.
+			fatal = r.failLocked(ClassClosed, nats.ErrConnectionClosed, now)
 		case !connected:
 			r.quietSince = now
 			if !r.inOutage {
@@ -434,6 +553,9 @@ func (r *runner) open(ctx context.Context, recreate bool) (jetstream.MessagesCon
 		}
 		if errors.Is(err, jetstream.ErrInvalidOption) {
 			// A configuration error: retrying cannot fix it.
+			r.mu.Lock()
+			r.halt(err)
+			r.mu.Unlock()
 			return nil, err
 		}
 		if fatal := r.fail(classify(err), err); fatal != nil {
@@ -452,14 +574,50 @@ func (r *runner) tryOpen(ctx context.Context) (jetstream.MessagesContext, error)
 		jetstream.PullHeartbeat(r.cfg.PullHeartbeat),
 		jetstream.WithMessagesErrOnMissingHeartbeat(true),
 	}
-	if r.cfg.PullMaxMessages > 0 {
-		opts = append(opts, jetstream.PullMaxMessages(r.cfg.PullMaxMessages))
+	batchSize := 0
+	if r.batched {
+		batchSize = r.cfg.BatchSize
 	}
+	pull, err := pullSize(r.cfg.PullMaxMessages, r.cfg.pullDerived, r.cfg.PullExpiry, batchSize, cons.CachedInfo())
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, jetstream.PullMaxMessages(pull))
 	iter, err := cons.Messages(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("opening message iterator: %w", err)
 	}
 	return iter, nil
+}
+
+// pullSize checks every limit of a consumer as the server holds it (the
+// server may fill them in from its own limits) against what the runner will
+// ask of it, and returns the pull size: requested (0 or less for nats.go's
+// default), capped at the effective MaxRequestBatch. A size the caller chose
+// above that limit, or an expiry above MaxRequestExpires, is a configuration
+// error, since the server refuses every such pull; so is an effective
+// MaxAckPending below batchSize (0 outside batch mode), which no batch could fill.
+func pullSize(requested int, derived bool, expiry time.Duration, batchSize int, info *jetstream.ConsumerInfo) (int, error) {
+	pull := requested
+	if pull <= 0 {
+		pull, derived = jetstream.DefaultMaxMessages, true
+	}
+	if info == nil {
+		return pull, nil
+	}
+	if m := info.Config.MaxAckPending; batchSize > 0 && m > 0 && m < batchSize {
+		return 0, fmt.Errorf("%w: the consumer's MaxAckPending %d is below BatchSize %d, so a batch could never fill", jetstream.ErrInvalidOption, m, batchSize)
+	}
+	if m := info.Config.MaxRequestExpires; m > 0 && expiry > m {
+		return 0, fmt.Errorf("%w: PullExpiry %s is above the consumer's MaxRequestExpires %s", jetstream.ErrInvalidOption, expiry, m)
+	}
+	if m := info.Config.MaxRequestBatch; m > 0 && pull > m {
+		if !derived {
+			return 0, fmt.Errorf("%w: PullMaxMessages %d is above the consumer's MaxRequestBatch %d", jetstream.ErrInvalidOption, pull, m)
+		}
+		pull = m
+	}
+	return pull, nil
 }
 
 func (r *runner) nextBackoff() time.Duration {
@@ -490,7 +648,9 @@ func (r *runner) failLocked(class ErrorClass, err error, now time.Time) error {
 
 	if class == ClassClosed {
 		r.log.Error("consume stopped: connection closed", "error", err)
-		return fmt.Errorf("%w: %w", ErrConnClosed, err)
+		fatal := fmt.Errorf("%w: %w", ErrConnClosed, err)
+		r.halt(fatal)
+		return fatal
 	}
 	if failing := now.Sub(r.failingSince); failing > r.cfg.MaxRecovery {
 		return r.giveUpLocked(class, err, failing)
@@ -505,7 +665,9 @@ func (r *runner) failLocked(class ErrorClass, err error, now time.Time) error {
 func (r *runner) giveUpLocked(class ErrorClass, err error, failing time.Duration) error {
 	r.log.Error("consume did not recover", "error", err, "class", class,
 		"failing_for", failing.Round(time.Millisecond), "errors", r.failures)
-	return fmt.Errorf("%w after %s: %w", ErrRecoveryTimeout, failing.Round(time.Millisecond), err)
+	fatal := fmt.Errorf("%w after %s: %w", ErrRecoveryTimeout, failing.Round(time.Millisecond), err)
+	r.halt(fatal)
+	return fatal
 }
 
 func (r *runner) healthyLocked() {
@@ -526,6 +688,93 @@ func (r *runner) healthyLocked() {
 func (r *runner) handle(ctx context.Context, span trace.Span, msg jetstream.Msg) {
 	defer span.End()
 	r.cfg.Handler(ctx, msg)
+}
+
+// batch collects messages from in and hands each batch to the BatchHandler
+// with hctx, until ctx ends. Messages not yet handed over are left unacked.
+func (r *runner) batch(ctx, hctx context.Context, in <-chan jetstream.Msg) {
+	for {
+		var msgs []jetstream.Msg
+		select {
+		case <-ctx.Done():
+			return
+		case m := <-in:
+			msgs = append(msgs, m)
+		}
+		linger := time.NewTimer(r.cfg.BatchLinger)
+	fill:
+		for len(msgs) < r.cfg.BatchSize {
+			select {
+			case m := <-in:
+				msgs = append(msgs, m)
+			case <-linger.C:
+				break fill
+			case <-ctx.Done():
+				linger.Stop()
+				return
+			}
+		}
+		linger.Stop()
+		msgs = latestDeliveries(msgs)
+
+		// Span first, so nothing runs between admission and the handler. The
+		// batch is admitted under the lock the watcher and stop give up
+		// under, as a single message is in consume.
+		sctx, span := StartProcessBatch(hctx, r.cfg.Destination, msgs)
+		r.mu.Lock()
+		admitted := r.admitLocked(ctx)
+		r.mu.Unlock()
+		if !admitted {
+			return
+		}
+		r.handleBatch(sctx, span, msgs)
+	}
+}
+
+// admitLocked reports whether a handler or batch may start: neither the
+// caller's context nor the runner's has ended, and the connection is not
+// closed for good. Called with mu held, the lock
+// every fatal decision halts the runner under.
+func (r *runner) admitLocked(ctx context.Context) bool {
+	if ctx.Err() != nil || r.parent.Err() != nil {
+		return false
+	}
+	if r.js.Conn().IsClosed() {
+		// Closed for good since the watcher last looked: nothing admitted now
+		// could ack. failLocked halts the runner with ErrConnClosed.
+		_ = r.failLocked(ClassClosed, nats.ErrConnectionClosed, time.Now())
+		return false
+	}
+	return true
+}
+
+func (r *runner) handleBatch(ctx context.Context, span trace.Span, msgs []jetstream.Msg) {
+	defer span.End()
+	r.cfg.BatchHandler(ctx, msgs)
+}
+
+// latestDeliveries keeps one delivery per stream sequence: a message whose
+// ack wait ran out while it waited in a batch is delivered again, and both
+// copies can reach the same batch. The newest delivery takes the place of
+// the first, so order is kept and an ack answers the current delivery. A
+// message whose metadata cannot be read is kept as it is.
+func latestDeliveries(msgs []jetstream.Msg) []jetstream.Msg {
+	at := make(map[uint64]int, len(msgs))
+	out := msgs[:0]
+	for _, m := range msgs {
+		md, err := m.Metadata()
+		if err != nil {
+			out = append(out, m)
+			continue
+		}
+		if i, ok := at[md.Sequence.Stream]; ok {
+			out[i] = m
+			continue
+		}
+		at[md.Sequence.Stream] = len(out)
+		out = append(out, m)
+	}
+	return out
 }
 
 // classify sorts an iterator or consumer error into an ErrorClass.
