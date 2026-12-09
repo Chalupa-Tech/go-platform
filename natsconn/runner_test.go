@@ -31,6 +31,8 @@ type testServer struct {
 	store string
 	mu    sync.Mutex
 	srv   *server.Server
+	// limits, if set, are the server's JetStream limits.
+	limits server.JSLimitOpts
 }
 
 func startTestServer(t *testing.T) *testServer {
@@ -49,6 +51,8 @@ func (ts *testServer) start() {
 		DontListen: true,
 		NoLog:      true,
 		NoSigs:     true,
+
+		JetStreamLimits: ts.limits,
 	})
 	if err != nil {
 		ts.t.Fatalf("new server: %v", err)

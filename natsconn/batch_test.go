@@ -2,12 +2,15 @@ package natsconn
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/attribute"
@@ -466,5 +469,61 @@ func TestPullAboveMaxRequestBatchRefused(t *testing.T) {
 	c = RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestBatch: 100}, BatchHandler: batch, BatchSize: 200, PullMaxMessages: 100}
 	if err := c.applyDefaults(); err != nil {
 		t.Fatalf("pull 100 within MaxRequestBatch 100 refused: %v", err)
+	}
+}
+
+// A server whose max_request_batch is below the pull size: the derived pull
+// is capped at it, in batch and in single-message mode, and consumption works.
+func TestPullCappedAtServerMaxRequestBatch(t *testing.T) {
+	for _, batched := range []bool{true, false} {
+		t.Run(fmt.Sprintf("batched=%v", batched), func(t *testing.T) {
+			ts := &testServer{t: t, store: t.TempDir(), limits: server.JSLimitOpts{MaxRequestBatch: 50}}
+			ts.start()
+			t.Cleanup(ts.stop)
+			var h *harness
+			if batched {
+				h = newBatchHarness(t, ts, &batchLog{}, nil)
+			} else {
+				h = newHarness(t, ts, nil)
+			}
+			h.publishNumbered(0, 120)
+			h.waitFor(120, 10*time.Second)
+		})
+	}
+}
+
+func TestPullSize(t *testing.T) {
+	limit := func(m int) *jetstream.ConsumerInfo {
+		return &jetstream.ConsumerInfo{Config: jetstream.ConsumerConfig{MaxRequestBatch: m}}
+	}
+	cases := []struct {
+		requested int
+		derived   bool
+		info      *jetstream.ConsumerInfo
+		want      int
+		wantErr   bool
+	}{
+		{0, false, nil, jetstream.DefaultMaxMessages, false},
+		{0, false, limit(50), 50, false},
+		{500, true, limit(50), 50, false},
+		{500, false, limit(50), 0, true},
+		{40, false, limit(50), 40, false},
+		{10, false, limit(0), 10, false},
+	}
+	for i, c := range cases {
+		got, err := pullSize(c.requested, c.derived, c.info)
+		if (err != nil) != c.wantErr || got != c.want {
+			t.Errorf("case %d: pullSize(%d, %v) = %d, %v; want %d, error %v", i, c.requested, c.derived, got, err, c.want, c.wantErr)
+		}
+		if err != nil && !errors.Is(err, jetstream.ErrInvalidOption) {
+			t.Errorf("case %d: %v is not a configuration error", i, err)
+		}
+	}
+}
+
+func TestBatchRefusesFiniteMaxDeliver(t *testing.T) {
+	c := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxDeliver: 3}, BatchHandler: func(context.Context, []jetstream.Msg) {}}
+	if err := c.applyDefaults(); err == nil {
+		t.Fatal("batch mode with MaxDeliver 3: want a config error")
 	}
 }

@@ -124,6 +124,9 @@ type RunnerConfig struct {
 	PullExpiry    time.Duration
 	PullHeartbeat time.Duration
 
+	// pullDerived: PullMaxMessages was set from BatchSize, not by the caller.
+	pullDerived bool
+
 	// Test hooks.
 	onError    func(ErrorClass, error)
 	onRecreate func()
@@ -147,11 +150,18 @@ func (c *RunnerConfig) applyBatchDefaults() error {
 	if c.BatchLinger == 0 {
 		c.BatchLinger = DefaultBatchLinger
 	}
+	if c.Consumer.MaxDeliver > 0 {
+		// A message waiting in a batch spends its ack wait, so it can be
+		// delivered again before its handler runs: a finite budget could run
+		// out before the message is ever handled.
+		return fmt.Errorf("natsconn: Consumer.MaxDeliver %d: batch mode needs unlimited deliveries", c.Consumer.MaxDeliver)
+	}
 	if m := c.Consumer.MaxAckPending; m > 0 && m < c.BatchSize {
 		return fmt.Errorf("natsconn: Consumer.MaxAckPending %d is below BatchSize %d, so a batch could never fill", m, c.BatchSize)
 	}
 	if c.PullMaxMessages == 0 {
 		c.PullMaxMessages = c.BatchSize
+		c.pullDerived = true
 	}
 	return nil
 }
@@ -291,6 +301,10 @@ type runner struct {
 	quietFor time.Duration
 	tick     time.Duration
 	batched  bool
+	// parent is the caller's context; halt ends the derived one. Every fatal
+	// decision calls halt under mu, so admitLocked sees it at once.
+	parent context.Context
+	halt   context.CancelCauseFunc
 
 	// mu guards the failure state, shared by the consume loop and the watcher.
 	mu           sync.Mutex
@@ -305,6 +319,7 @@ type runner struct {
 
 func (r *runner) run(parent context.Context) error {
 	ctx, giveUp := context.WithCancelCause(parent)
+	r.parent, r.halt = parent, giveUp
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -377,7 +392,7 @@ func (r *runner) consume(ctx, hctx context.Context, batches chan<- jetstream.Msg
 		// admitted and runs to the end with the caller's context.
 		r.mu.Lock()
 		r.waitingSince = time.Time{}
-		if ctx.Err() != nil {
+		if !r.admitLocked(ctx) {
 			r.mu.Unlock()
 			return nil
 		}
@@ -527,6 +542,9 @@ func (r *runner) open(ctx context.Context, recreate bool) (jetstream.MessagesCon
 		}
 		if errors.Is(err, jetstream.ErrInvalidOption) {
 			// A configuration error: retrying cannot fix it.
+			r.mu.Lock()
+			r.halt(err)
+			r.mu.Unlock()
 			return nil, err
 		}
 		if fatal := r.fail(classify(err), err); fatal != nil {
@@ -545,14 +563,38 @@ func (r *runner) tryOpen(ctx context.Context) (jetstream.MessagesContext, error)
 		jetstream.PullHeartbeat(r.cfg.PullHeartbeat),
 		jetstream.WithMessagesErrOnMissingHeartbeat(true),
 	}
-	if r.cfg.PullMaxMessages > 0 {
-		opts = append(opts, jetstream.PullMaxMessages(r.cfg.PullMaxMessages))
+	pull, err := pullSize(r.cfg.PullMaxMessages, r.cfg.pullDerived, cons.CachedInfo())
+	if err != nil {
+		return nil, err
 	}
+	opts = append(opts, jetstream.PullMaxMessages(pull))
 	iter, err := cons.Messages(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("opening message iterator: %w", err)
 	}
 	return iter, nil
+}
+
+// pullSize is the pull request size for a consumer as the server holds it:
+// requested (0 for nats.go's default), capped at the consumer's effective
+// MaxRequestBatch, which the server may fill in from its own limits. A size
+// the caller chose above that limit is a configuration error, since the
+// server refuses every such pull.
+func pullSize(requested int, derived bool, info *jetstream.ConsumerInfo) (int, error) {
+	pull := requested
+	if pull == 0 {
+		pull, derived = jetstream.DefaultMaxMessages, true
+	}
+	if info == nil {
+		return pull, nil
+	}
+	if m := info.Config.MaxRequestBatch; m > 0 && pull > m {
+		if !derived {
+			return 0, fmt.Errorf("%w: PullMaxMessages %d is above the consumer's MaxRequestBatch %d", jetstream.ErrInvalidOption, pull, m)
+		}
+		pull = m
+	}
+	return pull, nil
 }
 
 func (r *runner) nextBackoff() time.Duration {
@@ -583,7 +625,9 @@ func (r *runner) failLocked(class ErrorClass, err error, now time.Time) error {
 
 	if class == ClassClosed {
 		r.log.Error("consume stopped: connection closed", "error", err)
-		return fmt.Errorf("%w: %w", ErrConnClosed, err)
+		fatal := fmt.Errorf("%w: %w", ErrConnClosed, err)
+		r.halt(fatal)
+		return fatal
 	}
 	if failing := now.Sub(r.failingSince); failing > r.cfg.MaxRecovery {
 		return r.giveUpLocked(class, err, failing)
@@ -598,7 +642,9 @@ func (r *runner) failLocked(class ErrorClass, err error, now time.Time) error {
 func (r *runner) giveUpLocked(class ErrorClass, err error, failing time.Duration) error {
 	r.log.Error("consume did not recover", "error", err, "class", class,
 		"failing_for", failing.Round(time.Millisecond), "errors", r.failures)
-	return fmt.Errorf("%w after %s: %w", ErrRecoveryTimeout, failing.Round(time.Millisecond), err)
+	fatal := fmt.Errorf("%w after %s: %w", ErrRecoveryTimeout, failing.Round(time.Millisecond), err)
+	r.halt(fatal)
+	return fatal
 }
 
 func (r *runner) healthyLocked() {
@@ -653,13 +699,20 @@ func (r *runner) batch(ctx, hctx context.Context, in <-chan jetstream.Msg) {
 		// under, as a single message is in consume.
 		sctx, span := StartProcessBatch(hctx, r.cfg.Destination, msgs)
 		r.mu.Lock()
-		stopped := ctx.Err() != nil
+		admitted := r.admitLocked(ctx)
 		r.mu.Unlock()
-		if stopped {
+		if !admitted {
 			return
 		}
 		r.handleBatch(sctx, span, msgs)
 	}
+}
+
+// admitLocked reports whether a handler or batch may start: neither the
+// caller's context nor the runner's has ended. Called with mu held, the lock
+// every fatal decision halts the runner under.
+func (r *runner) admitLocked(ctx context.Context) bool {
+	return ctx.Err() == nil && r.parent.Err() == nil
 }
 
 func (r *runner) handleBatch(ctx context.Context, span trace.Span, msgs []jetstream.Msg) {
