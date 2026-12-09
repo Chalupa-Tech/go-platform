@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `natsconn.StartProcessBatch` starts one `process <destination>` span for a batch: a root span linked to each message's publisher trace, with `messaging.batch.message_count`.
 - `streams` holds the FINRA and LISTINGS stream definitions (`FinraConfig`, `ListingsConfig`), their subjects and the names of go-market-store's durable consumers on them, moved unchanged from go-event-feed.
 
+### Fixed (market-data phase-29)
+
+- `natsconn.Run` reads the limits of the consumer as the server returns it on every open: a pull size left to its default is capped at the effective `MaxRequestBatch`, and a pull size or `PullExpiry` the caller set above the server's limit, or (in batch mode) an effective `MaxAckPending` below `BatchSize`, stops `Run` with a configuration error.
+  Before, a server or account `max_request_batch` below 500 made the server refuse every pull, and nothing was consumed.
+- The watcher stops `Run` with `ErrConnClosed` as soon as the connection is closed for good, rather than counting it as an outage until `MaxRecovery`.
+
 ### Changed (platform phase-108)
 
 - `.github/workflows/ci.yml` is a short caller of `chalupa-infra/.github/workflows/go-ci-reusable.yml` instead of a copied file.

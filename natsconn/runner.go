@@ -159,7 +159,7 @@ func (c *RunnerConfig) applyBatchDefaults() error {
 	if m := c.Consumer.MaxAckPending; m > 0 && m < c.BatchSize {
 		return fmt.Errorf("natsconn: Consumer.MaxAckPending %d is below BatchSize %d, so a batch could never fill", m, c.BatchSize)
 	}
-	if c.PullMaxMessages == 0 {
+	if c.PullMaxMessages <= 0 {
 		c.PullMaxMessages = c.BatchSize
 		c.pullDerived = true
 	}
@@ -459,6 +459,11 @@ func (r *runner) watch(ctx context.Context, giveUp context.CancelCauseFunc) {
 		r.mu.Lock()
 		var fatal error
 		switch {
+		case nc.IsClosed():
+			// Closed for good. The consume loop would see this in Next, but it
+			// may be blocked handing a message to a busy batch: decide here, so
+			// no further batch is admitted on a connection that cannot ack.
+			fatal = r.failLocked(ClassClosed, nats.ErrConnectionClosed, now)
 		case !connected:
 			r.quietSince = now
 			if !r.inOutage {
@@ -566,7 +571,11 @@ func (r *runner) tryOpen(ctx context.Context) (jetstream.MessagesContext, error)
 		jetstream.PullHeartbeat(r.cfg.PullHeartbeat),
 		jetstream.WithMessagesErrOnMissingHeartbeat(true),
 	}
-	pull, err := pullSize(r.cfg.PullMaxMessages, r.cfg.pullDerived, r.cfg.PullExpiry, cons.CachedInfo())
+	batchSize := 0
+	if r.batched {
+		batchSize = r.cfg.BatchSize
+	}
+	pull, err := pullSize(r.cfg.PullMaxMessages, r.cfg.pullDerived, r.cfg.PullExpiry, batchSize, cons.CachedInfo())
 	if err != nil {
 		return nil, err
 	}
@@ -578,19 +587,23 @@ func (r *runner) tryOpen(ctx context.Context) (jetstream.MessagesContext, error)
 	return iter, nil
 }
 
-// pullSize checks every pull request limit of a consumer as the server
-// holds it (the server may fill them in from its own limits) and returns the
-// pull size: requested (0 for nats.go's default), capped at the effective
-// MaxRequestBatch. A size the caller chose above that limit, or an expiry
-// above MaxRequestExpires, is a configuration error, since the server
-// refuses every such pull.
-func pullSize(requested int, derived bool, expiry time.Duration, info *jetstream.ConsumerInfo) (int, error) {
+// pullSize checks every limit of a consumer as the server holds it (the
+// server may fill them in from its own limits) against what the runner will
+// ask of it, and returns the pull size: requested (0 or less for nats.go's
+// default), capped at the effective MaxRequestBatch. A size the caller chose
+// above that limit, or an expiry above MaxRequestExpires, is a configuration
+// error, since the server refuses every such pull; so is an effective
+// MaxAckPending below batchSize (0 outside batch mode), which no batch could fill.
+func pullSize(requested int, derived bool, expiry time.Duration, batchSize int, info *jetstream.ConsumerInfo) (int, error) {
 	pull := requested
-	if pull == 0 {
+	if pull <= 0 {
 		pull, derived = jetstream.DefaultMaxMessages, true
 	}
 	if info == nil {
 		return pull, nil
+	}
+	if m := info.Config.MaxAckPending; batchSize > 0 && m > 0 && m < batchSize {
+		return 0, fmt.Errorf("%w: the consumer's MaxAckPending %d is below BatchSize %d, so a batch could never fill", jetstream.ErrInvalidOption, m, batchSize)
 	}
 	if m := info.Config.MaxRequestExpires; m > 0 && expiry > m {
 		return 0, fmt.Errorf("%w: PullExpiry %s is above the consumer's MaxRequestExpires %s", jetstream.ErrInvalidOption, expiry, m)

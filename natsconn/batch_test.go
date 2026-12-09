@@ -509,9 +509,11 @@ func TestPullSize(t *testing.T) {
 		{500, false, limit(50), 0, true},
 		{40, false, limit(50), 40, false},
 		{10, false, limit(0), 10, false},
+		{-1, false, nil, jetstream.DefaultMaxMessages, false},
+		{-1, false, limit(50), 50, false},
 	}
 	for i, c := range cases {
-		got, err := pullSize(c.requested, c.derived, 30*time.Second, c.info)
+		got, err := pullSize(c.requested, c.derived, 30*time.Second, 0, c.info)
 		if (err != nil) != c.wantErr || got != c.want {
 			t.Errorf("case %d: pullSize(%d, %v) = %d, %v; want %d, error %v", i, c.requested, c.derived, got, err, c.want, c.wantErr)
 		}
@@ -530,14 +532,78 @@ func TestBatchRefusesFiniteMaxDeliver(t *testing.T) {
 
 func TestPullExpiryAboveMaxRequestExpires(t *testing.T) {
 	info := &jetstream.ConsumerInfo{Config: jetstream.ConsumerConfig{MaxRequestExpires: 10 * time.Second}}
-	if _, err := pullSize(0, true, 30*time.Second, info); !errors.Is(err, jetstream.ErrInvalidOption) {
+	if _, err := pullSize(0, true, 30*time.Second, 0, info); !errors.Is(err, jetstream.ErrInvalidOption) {
 		t.Fatalf("expiry 30s over a 10s limit: got %v, want a configuration error", err)
 	}
-	if _, err := pullSize(0, true, 10*time.Second, info); err != nil {
+	if _, err := pullSize(0, true, 10*time.Second, 0, info); err != nil {
 		t.Fatalf("expiry at the limit refused: %v", err)
 	}
 	c := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestExpires: 10 * time.Second}, Handler: func(context.Context, jetstream.Msg) {}}
 	if err := c.applyDefaults(); err == nil {
 		t.Fatal("default PullExpiry 30s over MaxRequestExpires 10s: want a config error")
+	}
+}
+
+// A server whose MaxAckPending is below BatchSize gives an omitted limit that
+// value: Run stops with a configuration error instead of lingering on every batch.
+func TestBatchRefusesEffectiveMaxAckPendingBelowBatchSize(t *testing.T) {
+	info := &jetstream.ConsumerInfo{Config: jetstream.ConsumerConfig{MaxAckPending: 10}}
+	if _, err := pullSize(0, true, 30*time.Second, 100, info); !errors.Is(err, jetstream.ErrInvalidOption) {
+		t.Fatalf("got %v, want a configuration error", err)
+	}
+	if _, err := pullSize(0, true, 30*time.Second, 0, info); err != nil {
+		t.Fatalf("single-message mode refused: %v", err)
+	}
+
+	ts := &testServer{t: t, store: t.TempDir(), limits: server.JSLimitOpts{MaxAckPending: 10}}
+	ts.start()
+	t.Cleanup(ts.stop)
+	h := newBatchHarness(t, ts, &batchLog{}, nil)
+	select {
+	case err := <-h.done:
+		h.done <- err
+		if !errors.Is(err, jetstream.ErrInvalidOption) {
+			t.Fatalf("Run returned %v, want a configuration error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run kept going with an effective MaxAckPending below BatchSize")
+	}
+}
+
+// The connection closes while a batch is being handled and the consume loop
+// waits to hand over more: no further batch starts, and Run reports the close.
+func TestBatchConnectionClosedWhileBusy(t *testing.T) {
+	ts := startTestServer(t)
+	started := make(chan struct{}, 10)
+	var calls atomic.Int64
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchSize = 2
+		c.BatchLinger = 10 * time.Millisecond
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) {
+			calls.Add(1)
+			started <- struct{}{}
+			time.Sleep(time.Second)
+		}
+	})
+	h.publishNumbered(0, 10)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no batch started")
+	}
+	time.Sleep(100 * time.Millisecond) // the queue fills and consume blocks on it
+	h.conn.Close()
+	select {
+	case err := <-h.done:
+		h.done <- err
+		if !errors.Is(err, ErrConnClosed) {
+			t.Fatalf("Run returned %v, want ErrConnClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run kept going on a closed connection")
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d batches ran, want 1: a batch started on a closed connection", n)
 	}
 }
