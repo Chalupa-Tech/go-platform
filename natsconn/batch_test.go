@@ -511,7 +511,7 @@ func TestPullSize(t *testing.T) {
 		{10, false, limit(0), 10, false},
 	}
 	for i, c := range cases {
-		got, err := pullSize(c.requested, c.derived, c.info)
+		got, err := pullSize(c.requested, c.derived, 30*time.Second, c.info)
 		if (err != nil) != c.wantErr || got != c.want {
 			t.Errorf("case %d: pullSize(%d, %v) = %d, %v; want %d, error %v", i, c.requested, c.derived, got, err, c.want, c.wantErr)
 		}
@@ -525,5 +525,19 @@ func TestBatchRefusesFiniteMaxDeliver(t *testing.T) {
 	c := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxDeliver: 3}, BatchHandler: func(context.Context, []jetstream.Msg) {}}
 	if err := c.applyDefaults(); err == nil {
 		t.Fatal("batch mode with MaxDeliver 3: want a config error")
+	}
+}
+
+func TestPullExpiryAboveMaxRequestExpires(t *testing.T) {
+	info := &jetstream.ConsumerInfo{Config: jetstream.ConsumerConfig{MaxRequestExpires: 10 * time.Second}}
+	if _, err := pullSize(0, true, 30*time.Second, info); !errors.Is(err, jetstream.ErrInvalidOption) {
+		t.Fatalf("expiry 30s over a 10s limit: got %v, want a configuration error", err)
+	}
+	if _, err := pullSize(0, true, 10*time.Second, info); err != nil {
+		t.Fatalf("expiry at the limit refused: %v", err)
+	}
+	c := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestExpires: 10 * time.Second}, Handler: func(context.Context, jetstream.Msg) {}}
+	if err := c.applyDefaults(); err == nil {
+		t.Fatal("default PullExpiry 30s over MaxRequestExpires 10s: want a config error")
 	}
 }

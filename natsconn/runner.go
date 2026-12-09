@@ -218,6 +218,9 @@ func (c *RunnerConfig) applyDefaults() error {
 		// The server refuses every pull larger than this, so nothing would be consumed.
 		return fmt.Errorf("natsconn: PullMaxMessages %d is above Consumer.MaxRequestBatch %d", c.PullMaxMessages, m)
 	}
+	if m := c.Consumer.MaxRequestExpires; m > 0 && c.PullExpiry > m {
+		return fmt.Errorf("natsconn: PullExpiry %s is above Consumer.MaxRequestExpires %s", c.PullExpiry, m)
+	}
 	if c.PullHeartbeat*2 > c.PullExpiry {
 		return fmt.Errorf("natsconn: PullHeartbeat %s must be under half of PullExpiry %s", c.PullHeartbeat, c.PullExpiry)
 	}
@@ -563,7 +566,7 @@ func (r *runner) tryOpen(ctx context.Context) (jetstream.MessagesContext, error)
 		jetstream.PullHeartbeat(r.cfg.PullHeartbeat),
 		jetstream.WithMessagesErrOnMissingHeartbeat(true),
 	}
-	pull, err := pullSize(r.cfg.PullMaxMessages, r.cfg.pullDerived, cons.CachedInfo())
+	pull, err := pullSize(r.cfg.PullMaxMessages, r.cfg.pullDerived, r.cfg.PullExpiry, cons.CachedInfo())
 	if err != nil {
 		return nil, err
 	}
@@ -575,18 +578,22 @@ func (r *runner) tryOpen(ctx context.Context) (jetstream.MessagesContext, error)
 	return iter, nil
 }
 
-// pullSize is the pull request size for a consumer as the server holds it:
-// requested (0 for nats.go's default), capped at the consumer's effective
-// MaxRequestBatch, which the server may fill in from its own limits. A size
-// the caller chose above that limit is a configuration error, since the
-// server refuses every such pull.
-func pullSize(requested int, derived bool, info *jetstream.ConsumerInfo) (int, error) {
+// pullSize checks every pull request limit of a consumer as the server
+// holds it (the server may fill them in from its own limits) and returns the
+// pull size: requested (0 for nats.go's default), capped at the effective
+// MaxRequestBatch. A size the caller chose above that limit, or an expiry
+// above MaxRequestExpires, is a configuration error, since the server
+// refuses every such pull.
+func pullSize(requested int, derived bool, expiry time.Duration, info *jetstream.ConsumerInfo) (int, error) {
 	pull := requested
 	if pull == 0 {
 		pull, derived = jetstream.DefaultMaxMessages, true
 	}
 	if info == nil {
 		return pull, nil
+	}
+	if m := info.Config.MaxRequestExpires; m > 0 && expiry > m {
+		return 0, fmt.Errorf("%w: PullExpiry %s is above the consumer's MaxRequestExpires %s", jetstream.ErrInvalidOption, expiry, m)
 	}
 	if m := info.Config.MaxRequestBatch; m > 0 && pull > m {
 		if !derived {
