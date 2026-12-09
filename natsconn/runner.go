@@ -156,9 +156,6 @@ func (c *RunnerConfig) applyBatchDefaults() error {
 		// out before the message is ever handled.
 		return fmt.Errorf("natsconn: Consumer.MaxDeliver %d: batch mode needs unlimited deliveries", c.Consumer.MaxDeliver)
 	}
-	if m := c.Consumer.MaxAckPending; m > 0 && m < c.BatchSize {
-		return fmt.Errorf("natsconn: Consumer.MaxAckPending %d is below BatchSize %d, so a batch could never fill", m, c.BatchSize)
-	}
 	if c.PullMaxMessages <= 0 {
 		c.PullMaxMessages = c.BatchSize
 		c.pullDerived = true
@@ -214,12 +211,18 @@ func (c *RunnerConfig) applyDefaults() error {
 		// nats.go refuses an idle heartbeat outside this range.
 		return fmt.Errorf("natsconn: PullHeartbeat %s must be within 500ms-30s", c.PullHeartbeat)
 	}
-	if m := c.Consumer.MaxRequestBatch; m > 0 && c.PullMaxMessages > m {
-		// The server refuses every pull larger than this, so nothing would be consumed.
-		return fmt.Errorf("natsconn: PullMaxMessages %d is above Consumer.MaxRequestBatch %d", c.PullMaxMessages, m)
+	// The caller's own consumer limits, by the rule tryOpen applies to the
+	// limits the server returns on every open.
+	batchSize := 0
+	if c.BatchHandler != nil {
+		batchSize = c.BatchSize
 	}
-	if m := c.Consumer.MaxRequestExpires; m > 0 && c.PullExpiry > m {
-		return fmt.Errorf("natsconn: PullExpiry %s is above Consumer.MaxRequestExpires %s", c.PullExpiry, m)
+	pull, err := pullSize(c.PullMaxMessages, c.pullDerived, c.PullExpiry, batchSize, &jetstream.ConsumerInfo{Config: c.Consumer})
+	if err != nil {
+		return fmt.Errorf("natsconn: %w", err)
+	}
+	if c.PullMaxMessages > 0 {
+		c.PullMaxMessages = pull
 	}
 	if c.PullHeartbeat*2 > c.PullExpiry {
 		return fmt.Errorf("natsconn: PullHeartbeat %s must be under half of PullExpiry %s", c.PullHeartbeat, c.PullExpiry)
@@ -729,10 +732,20 @@ func (r *runner) batch(ctx, hctx context.Context, in <-chan jetstream.Msg) {
 }
 
 // admitLocked reports whether a handler or batch may start: neither the
-// caller's context nor the runner's has ended. Called with mu held, the lock
+// caller's context nor the runner's has ended, and the connection is not
+// closed for good. Called with mu held, the lock
 // every fatal decision halts the runner under.
 func (r *runner) admitLocked(ctx context.Context) bool {
-	return ctx.Err() == nil && r.parent.Err() == nil
+	if ctx.Err() != nil || r.parent.Err() != nil {
+		return false
+	}
+	if r.js.Conn().IsClosed() {
+		// Closed for good since the watcher last looked: nothing admitted now
+		// could ack. failLocked halts the runner with ErrConnClosed.
+		_ = r.failLocked(ClassClosed, nats.ErrConnectionClosed, time.Now())
+		return false
+	}
+	return true
 }
 
 func (r *runner) handleBatch(ctx context.Context, span trace.Span, msgs []jetstream.Msg) {

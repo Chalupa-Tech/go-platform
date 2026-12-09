@@ -462,13 +462,41 @@ func TestLatestDeliveries(t *testing.T) {
 
 func TestPullAboveMaxRequestBatchRefused(t *testing.T) {
 	batch := func(context.Context, []jetstream.Msg) {}
-	c := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestBatch: 100}, BatchHandler: batch, BatchSize: 200}
+	// A pull the caller chose above the limit: refused.
+	c := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestBatch: 100}, BatchHandler: batch, BatchSize: 200, PullMaxMessages: 150}
 	if err := c.applyDefaults(); err == nil {
-		t.Fatal("a derived pull of 200 over MaxRequestBatch 100: want a config error")
+		t.Fatal("an explicit pull of 150 over MaxRequestBatch 100: want a config error")
+	}
+	// A pull derived from BatchSize: capped, and a batch fills across pulls.
+	c = RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestBatch: 100}, BatchHandler: batch, BatchSize: 200}
+	if err := c.applyDefaults(); err != nil || c.PullMaxMessages != 100 {
+		t.Fatalf("derived pull over MaxRequestBatch 100: got %d, %v; want capped at 100", c.PullMaxMessages, err)
 	}
 	c = RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestBatch: 100}, BatchHandler: batch, BatchSize: 200, PullMaxMessages: 100}
 	if err := c.applyDefaults(); err != nil {
 		t.Fatalf("pull 100 within MaxRequestBatch 100 refused: %v", err)
+	}
+}
+
+// A batch size above the caller's MaxRequestBatch still consumes, its
+// batches filled across pulls.
+func TestBatchFillsAcrossCappedPulls(t *testing.T) {
+	ts := startTestServer(t)
+	log := &batchLog{}
+	h := newBatchHarness(t, ts, log, func(c *RunnerConfig) {
+		c.BatchSize = 40
+		c.BatchLinger = 300 * time.Millisecond
+		c.Consumer.MaxRequestBatch = 15
+	})
+	h.publishNumbered(0, 80)
+	h.waitFor(80, 10*time.Second)
+	sizes, _ := log.snapshot()
+	largest := 0
+	for _, n := range sizes {
+		largest = max(largest, n)
+	}
+	if largest <= 15 {
+		t.Fatalf("largest batch %d: batches did not fill across pulls of 15", largest)
 	}
 }
 
@@ -605,5 +633,38 @@ func TestBatchConnectionClosedWhileBusy(t *testing.T) {
 	}
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("%d batches ran, want 1: a batch started on a closed connection", n)
+	}
+}
+
+// The handler closes the connection as its batch ends, with the next batch
+// already queued: it is not admitted, before the watcher's next look.
+func TestBatchNotAdmittedAfterClose(t *testing.T) {
+	ts := startTestServer(t)
+	var hp atomic.Pointer[harness]
+	var calls atomic.Int64
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchSize = 2
+		c.BatchLinger = 10 * time.Millisecond
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) {
+			if calls.Add(1) == 1 {
+				time.Sleep(200 * time.Millisecond) // the next batch is queued
+				hp.Load().conn.Close()
+			}
+		}
+	})
+	hp.Store(h)
+	h.publishNumbered(0, 10)
+	select {
+	case err := <-h.done:
+		h.done <- err
+		if !errors.Is(err, ErrConnClosed) {
+			t.Fatalf("Run returned %v, want ErrConnClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run kept going on a closed connection")
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d batches ran, want 1: a queued batch started after Close", n)
 	}
 }
