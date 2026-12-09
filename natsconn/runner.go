@@ -86,7 +86,9 @@ type RunnerConfig struct {
 	// handling order across failures: a redelivered message can arrive
 	// after later ones, and two processes on one durable each get part of
 	// the stream. A handler that needs one message handled after others
-	// must not rely on delivery order.
+	// must not rely on delivery order. A batch holds one delivery per
+	// stream sequence, but a message can come again in a later batch
+	// (at-least-once), so the handler must be idempotent.
 	BatchHandler func(ctx context.Context, msgs []jetstream.Msg)
 	// BatchSize is the most messages in one BatchHandler call. Default 500.
 	// Consumer.MaxAckPending must be 0 (the server's default), -1, or at
@@ -202,6 +204,10 @@ func (c *RunnerConfig) applyDefaults() error {
 		// nats.go refuses an idle heartbeat outside this range.
 		return fmt.Errorf("natsconn: PullHeartbeat %s must be within 500ms-30s", c.PullHeartbeat)
 	}
+	if m := c.Consumer.MaxRequestBatch; m > 0 && c.PullMaxMessages > m {
+		// The server refuses every pull larger than this, so nothing would be consumed.
+		return fmt.Errorf("natsconn: PullMaxMessages %d is above Consumer.MaxRequestBatch %d", c.PullMaxMessages, m)
+	}
 	if c.PullHeartbeat*2 > c.PullExpiry {
 		return fmt.Errorf("natsconn: PullHeartbeat %s must be under half of PullExpiry %s", c.PullHeartbeat, c.PullExpiry)
 	}
@@ -316,7 +322,14 @@ func (r *runner) run(parent context.Context) error {
 		}()
 	}
 
-	err := r.consume(ctx, parent, batches)
+	// stop gives up under the lock the batcher admits under, so no batch
+	// starts once consume has returned, even before its iterator is stopped.
+	stop := func() {
+		r.mu.Lock()
+		giveUp(nil)
+		r.mu.Unlock()
+	}
+	err := r.consume(ctx, parent, batches, stop)
 	giveUp(nil)
 	wg.Wait()
 
@@ -335,13 +348,16 @@ func (r *runner) run(parent context.Context) error {
 
 // consume reads until ctx ends (it returns nil) or a failure is fatal.
 // Handlers get hctx, which ends only with the caller's context. In batch mode
-// each message goes to batches instead of a handler.
-func (r *runner) consume(ctx, hctx context.Context, batches chan<- jetstream.Msg) error {
+// each message goes to batches instead of a handler. stop runs as consume
+// returns, before its iterator is stopped.
+func (r *runner) consume(ctx, hctx context.Context, batches chan<- jetstream.Msg, stop func()) error {
+	defer stop()
 	iter, err := r.open(ctx, false)
 	if err != nil || iter == nil {
 		return err
 	}
 	defer func() { iter.Stop() }()
+	defer stop() // before the iterator is stopped
 	r.log.Info("consume runner started")
 
 	for {
@@ -607,8 +623,6 @@ func (r *runner) handle(ctx context.Context, span trace.Span, msg jetstream.Msg)
 
 // batch collects messages from in and hands each batch to the BatchHandler
 // with hctx, until ctx ends. Messages not yet handed over are left unacked.
-// Filling a batch does not watch ctx (it ends within BatchLinger anyway), so
-// the check under the lock below is the one gate between a stop and a batch.
 func (r *runner) batch(ctx, hctx context.Context, in <-chan jetstream.Msg) {
 	for {
 		var msgs []jetstream.Msg
@@ -626,26 +640,55 @@ func (r *runner) batch(ctx, hctx context.Context, in <-chan jetstream.Msg) {
 				msgs = append(msgs, m)
 			case <-linger.C:
 				break fill
+			case <-ctx.Done():
+				linger.Stop()
+				return
 			}
 		}
 		linger.Stop()
+		msgs = latestDeliveries(msgs)
 
-		// Admitted under the lock the watcher gives up under, as a single
-		// message is in consume.
+		// Span first, so nothing runs between admission and the handler. The
+		// batch is admitted under the lock the watcher and stop give up
+		// under, as a single message is in consume.
+		sctx, span := StartProcessBatch(hctx, r.cfg.Destination, msgs)
 		r.mu.Lock()
 		stopped := ctx.Err() != nil
 		r.mu.Unlock()
 		if stopped {
 			return
 		}
-		r.handleBatch(hctx, msgs)
+		r.handleBatch(sctx, span, msgs)
 	}
 }
 
-func (r *runner) handleBatch(ctx context.Context, msgs []jetstream.Msg) {
-	sctx, span := StartProcessBatch(ctx, r.cfg.Destination, msgs)
+func (r *runner) handleBatch(ctx context.Context, span trace.Span, msgs []jetstream.Msg) {
 	defer span.End()
-	r.cfg.BatchHandler(sctx, msgs)
+	r.cfg.BatchHandler(ctx, msgs)
+}
+
+// latestDeliveries keeps one delivery per stream sequence: a message whose
+// ack wait ran out while it waited in a batch is delivered again, and both
+// copies can reach the same batch. The newest delivery takes the place of
+// the first, so order is kept and an ack answers the current delivery. A
+// message whose metadata cannot be read is kept as it is.
+func latestDeliveries(msgs []jetstream.Msg) []jetstream.Msg {
+	at := make(map[uint64]int, len(msgs))
+	out := msgs[:0]
+	for _, m := range msgs {
+		md, err := m.Metadata()
+		if err != nil {
+			out = append(out, m)
+			continue
+		}
+		if i, ok := at[md.Sequence.Stream]; ok {
+			out[i] = m
+			continue
+		}
+		at[md.Sequence.Stream] = len(out)
+		out = append(out, m)
+	}
+	return out
 }
 
 // classify sorts an iterator or consumer error into an ErrorClass.

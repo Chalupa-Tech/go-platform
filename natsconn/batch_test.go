@@ -358,3 +358,113 @@ func TestBatchSpanLinksPublishers(t *testing.T) {
 		return linked == 3 && sized == 3
 	}, "batch spans link all three publishers and count three messages")
 }
+
+// A message whose ack wait runs out while its batch lingers is delivered
+// again; the batch holds it once, as its newest delivery.
+func TestBatchHoldsOneDeliveryPerSequence(t *testing.T) {
+	ts := startTestServer(t)
+	log := &batchLog{}
+	var redelivered atomic.Int64
+	var hp atomic.Pointer[harness]
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchSize = 100
+		c.BatchLinger = 1500 * time.Millisecond
+		c.Consumer.AckWait = 300 * time.Millisecond
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) {
+			for _, m := range msgs {
+				if md, err := m.Metadata(); err == nil && md.NumDelivered > 1 {
+					redelivered.Add(1)
+				}
+			}
+			log.handler(hp.Load())(ctx, msgs)
+		}
+	})
+	hp.Store(h)
+	h.publishNumbered(0, 3)
+	h.waitFor(3, 5*time.Second)
+	time.Sleep(200 * time.Millisecond)
+
+	sizes, payload := log.snapshot()
+	if len(sizes) == 0 || sizes[0] != 3 {
+		t.Fatalf("first batch sizes %v, want one batch of 3", sizes)
+	}
+	for i, p := range payload[:3] {
+		if p != i {
+			t.Fatalf("payloads %v: order not kept", payload)
+		}
+	}
+	if redelivered.Load() == 0 {
+		t.Fatal("no redelivery reached the batch: the test did not exercise an expired ack wait")
+	}
+}
+
+// Shutdown does not wait for a partial batch's linger.
+func TestBatchCancelDoesNotWaitForLinger(t *testing.T) {
+	ts := startTestServer(t)
+	var called atomic.Int64
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchLinger = time.Minute
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) { called.Add(1) }
+	})
+	h.publishNumbered(0, 1)
+	time.Sleep(300 * time.Millisecond) // the message is in a lingering batch
+	start := time.Now()
+	h.cancel()
+	select {
+	case err := <-h.done:
+		h.done <- err
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner waited for the linger")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("stop took %s", d)
+	}
+	if called.Load() != 0 {
+		t.Fatal("a lingering batch was handled after cancel")
+	}
+}
+
+// fakeMsg is a jetstream.Msg with only its metadata.
+type fakeMsg struct {
+	jetstream.Msg
+	seq, delivered uint64
+	bad            bool
+}
+
+func (f fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
+	if f.bad {
+		return nil, jetstream.ErrNotJSMessage
+	}
+	return &jetstream.MsgMetadata{Sequence: jetstream.SequencePair{Stream: f.seq}, NumDelivered: f.delivered}, nil
+}
+
+func TestLatestDeliveries(t *testing.T) {
+	in := []jetstream.Msg{
+		fakeMsg{seq: 1, delivered: 1}, fakeMsg{seq: 2, delivered: 1}, fakeMsg{bad: true},
+		fakeMsg{seq: 1, delivered: 2}, fakeMsg{seq: 3, delivered: 1}, fakeMsg{bad: true},
+	}
+	out := latestDeliveries(in)
+	want := []fakeMsg{{seq: 1, delivered: 2}, {seq: 2, delivered: 1}, {bad: true}, {seq: 3, delivered: 1}, {bad: true}}
+	if len(out) != len(want) {
+		t.Fatalf("got %d messages, want %d", len(out), len(want))
+	}
+	for i, m := range out {
+		if m.(fakeMsg) != want[i] {
+			t.Fatalf("message %d: got %+v, want %+v", i, m, want[i])
+		}
+	}
+}
+
+func TestPullAboveMaxRequestBatchRefused(t *testing.T) {
+	batch := func(context.Context, []jetstream.Msg) {}
+	c := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestBatch: 100}, BatchHandler: batch, BatchSize: 200}
+	if err := c.applyDefaults(); err == nil {
+		t.Fatal("a derived pull of 200 over MaxRequestBatch 100: want a config error")
+	}
+	c = RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxRequestBatch: 100}, BatchHandler: batch, BatchSize: 200, PullMaxMessages: 100}
+	if err := c.applyDefaults(); err != nil {
+		t.Fatalf("pull 100 within MaxRequestBatch 100 refused: %v", err)
+	}
+}
