@@ -1,0 +1,360 @@
+package natsconn
+
+import (
+	"context"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/attribute"
+)
+
+// batchLog keeps what a BatchHandler saw: each batch's size and every
+// message's payload, in handling order.
+type batchLog struct {
+	mu      sync.Mutex
+	sizes   []int
+	payload []int
+}
+
+func (b *batchLog) handler(h *harness) func(context.Context, []jetstream.Msg) {
+	return func(_ context.Context, msgs []jetstream.Msg) {
+		b.mu.Lock()
+		b.sizes = append(b.sizes, len(msgs))
+		for _, m := range msgs {
+			n, err := strconv.Atoi(string(m.Data()))
+			if err != nil {
+				n = -1
+			}
+			b.payload = append(b.payload, n)
+		}
+		b.mu.Unlock()
+		for _, m := range msgs {
+			_ = m.Ack()
+		}
+		h.got.Add(int64(len(msgs)))
+	}
+}
+
+func (b *batchLog) snapshot() ([]int, []int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]int(nil), b.sizes...), append([]int(nil), b.payload...)
+}
+
+// newBatchHarness runs the harness in batch mode; mutate may change the rest.
+func newBatchHarness(t *testing.T, ts *testServer, log *batchLog, mutate func(*RunnerConfig)) *harness {
+	t.Helper()
+	var hp atomic.Pointer[harness]
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) {
+			for hp.Load() == nil {
+				time.Sleep(time.Millisecond)
+			}
+			log.handler(hp.Load())(ctx, msgs)
+		}
+		c.BatchSize = 100
+		c.BatchLinger = 50 * time.Millisecond
+		if mutate != nil {
+			mutate(c)
+		}
+	})
+	hp.Store(h)
+	return h
+}
+
+// publishNumbered publishes the payloads from, from+1, ... from+n-1 without
+// waiting for each ack, so a backlog builds faster than the consumer drains it.
+func (h *harness) publishNumbered(from, n int) {
+	h.t.Helper()
+	futures := make([]jetstream.PubAckFuture, 0, n)
+	for i := from; i < from+n; i++ {
+		f, err := h.js.PublishAsync("runner.test.msg", []byte(strconv.Itoa(i)))
+		if err != nil {
+			h.t.Fatalf("publish: %v", err)
+		}
+		futures = append(futures, f)
+	}
+	select {
+	case <-h.js.PublishAsyncComplete():
+	case <-time.After(10 * time.Second):
+		h.t.Fatal("publishes not acknowledged")
+	}
+	for _, f := range futures {
+		select {
+		case <-f.Ok():
+		case err := <-f.Err():
+			h.t.Fatalf("publish: %v", err)
+		}
+	}
+}
+
+func TestBatchHandlesEachMessageOnceInOrder(t *testing.T) {
+	ts := startTestServer(t)
+	log := &batchLog{}
+	h := newBatchHarness(t, ts, log, nil)
+	const n = 1050
+	h.publishNumbered(0, n)
+	h.waitFor(n, 15*time.Second)
+
+	sizes, payload := log.snapshot()
+	if len(payload) != n {
+		t.Fatalf("handled %d messages, want %d", len(payload), n)
+	}
+	for i, p := range payload {
+		if p != i {
+			t.Fatalf("message %d has payload %d: not handled once each in delivery order", i, p)
+		}
+	}
+	largest := 0
+	for _, s := range sizes {
+		if s > 100 {
+			t.Fatalf("batch of %d, over BatchSize 100", s)
+		}
+		largest = max(largest, s)
+	}
+	if largest < 2 {
+		t.Fatalf("largest batch %d: messages were not batched (%d batches)", largest, len(sizes))
+	}
+	if n := len(h.rec.snapshot()); n != 0 {
+		h.rec.log(t)
+		t.Fatalf("healthy run saw %d errors", n)
+	}
+}
+
+// A batch that cannot fill is handed over after BatchLinger.
+func TestBatchLingerHandsOverPartialBatch(t *testing.T) {
+	ts := startTestServer(t)
+	log := &batchLog{}
+	h := newBatchHarness(t, ts, log, nil)
+	start := time.Now()
+	h.publishNumbered(0, 3)
+	h.waitFor(3, 5*time.Second)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("partial batch took %s", d)
+	}
+	sizes, _ := log.snapshot()
+	if len(sizes) > 3 {
+		t.Fatalf("%d batches for 3 messages", len(sizes))
+	}
+}
+
+func TestBatchRecreatesDeletedConsumer(t *testing.T) {
+	ts := startTestServer(t)
+	log := &batchLog{}
+	h := newBatchHarness(t, ts, log, nil)
+	h.publishNumbered(0, 5)
+	h.waitFor(5, 5*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.js.DeleteConsumer(ctx, testStream, testConsumer); err != nil {
+		t.Fatalf("delete consumer: %v", err)
+	}
+	waitUntil(t, 5*time.Second, func() bool { return h.recreate.Load() > 0 }, "consumer recreated")
+
+	// Consumption goes on after the recreation (the new consumer may also
+	// replay the first five: DeliverAll on a limits stream).
+	h.publishNumbered(5, 5)
+	h.waitFor(10, 5*time.Second)
+	if h.rec.count(ClassTerminal) == 0 {
+		h.rec.log(t)
+		t.Fatal("deletion was not classed terminal")
+	}
+	h.assertBounded()
+}
+
+func TestBatchNoBatchAfterCancel(t *testing.T) {
+	ts := startTestServer(t)
+	var hp atomic.Pointer[harness]
+	var batches atomic.Int64
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchSize = 5
+		c.BatchLinger = 20 * time.Millisecond
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) {
+			batches.Add(1)
+			hp.Load().cancel()
+			time.Sleep(100 * time.Millisecond) // let more messages arrive
+		}
+	})
+	hp.Store(h)
+	h.publishNumbered(0, 20)
+	select {
+	case err := <-h.done:
+		h.done <- err
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not stop")
+	}
+	if n := batches.Load(); n != 1 {
+		t.Fatalf("%d batches ran, want 1: a batch started after cancel", n)
+	}
+}
+
+// Run returns only once an admitted batch has finished.
+func TestBatchRunWaitsForAdmittedBatch(t *testing.T) {
+	ts := startTestServer(t)
+	started := make(chan struct{})
+	var finished atomic.Bool
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchLinger = 10 * time.Millisecond
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) {
+			close(started)
+			time.Sleep(300 * time.Millisecond)
+			finished.Store(true)
+		}
+	})
+	h.publishNumbered(0, 1)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("batch not started")
+	}
+	h.cancel()
+	select {
+	case err := <-h.done:
+		h.done <- err
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not stop")
+	}
+	if !finished.Load() {
+		t.Fatal("Run returned while a batch was still being handled")
+	}
+}
+
+// A Nakked batch is delivered again and handled.
+func TestBatchNakRedelivers(t *testing.T) {
+	ts := startTestServer(t)
+	var hp atomic.Pointer[harness]
+	var calls atomic.Int64
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchLinger = 20 * time.Millisecond
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) {
+			if calls.Add(1) == 1 {
+				for _, m := range msgs {
+					_ = m.Nak()
+				}
+				return
+			}
+			for _, m := range msgs {
+				_ = m.Ack()
+			}
+			hp.Load().got.Add(int64(len(msgs)))
+		}
+	})
+	hp.Store(h)
+	h.publishNumbered(0, 4)
+	h.waitFor(4, 5*time.Second)
+	if calls.Load() < 2 {
+		t.Fatalf("%d calls, want the Nakked batch handled again", calls.Load())
+	}
+}
+
+func TestBatchConfig(t *testing.T) {
+	batch := func(context.Context, []jetstream.Msg) {}
+	single := func(context.Context, jetstream.Msg) {}
+	durable := jetstream.ConsumerConfig{Durable: "d"}
+	bad := map[string]RunnerConfig{
+		"both handlers":              {Stream: "S", Consumer: durable, Handler: single, BatchHandler: batch},
+		"negative size":              {Stream: "S", Consumer: durable, BatchHandler: batch, BatchSize: -1},
+		"negative linger":            {Stream: "S", Consumer: durable, BatchHandler: batch, BatchLinger: -time.Second},
+		"max ack pending below size": {Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxAckPending: 10}, BatchHandler: batch, BatchSize: 50},
+	}
+	for name, cfg := range bad {
+		t.Run(name, func(t *testing.T) {
+			if err := cfg.applyDefaults(); err == nil {
+				t.Fatal("want a config error")
+			}
+		})
+	}
+
+	cfg := RunnerConfig{Stream: "S", Consumer: durable, BatchHandler: batch}
+	if err := cfg.applyDefaults(); err != nil {
+		t.Fatalf("valid config refused: %v", err)
+	}
+	if cfg.BatchSize != DefaultBatchSize || cfg.BatchLinger != DefaultBatchLinger || cfg.PullMaxMessages != DefaultBatchSize {
+		t.Fatalf("defaults: size %d linger %s pull %d", cfg.BatchSize, cfg.BatchLinger, cfg.PullMaxMessages)
+	}
+	for _, m := range []int{-1, 0, 500, 1000} {
+		c := RunnerConfig{Stream: "S", Consumer: jetstream.ConsumerConfig{Durable: "d", MaxAckPending: m}, BatchHandler: batch}
+		if err := c.applyDefaults(); err != nil {
+			t.Fatalf("MaxAckPending %d refused: %v", m, err)
+		}
+	}
+	kept := RunnerConfig{Stream: "S", Consumer: durable, BatchHandler: batch, BatchSize: 20, PullMaxMessages: 7}
+	if err := kept.applyDefaults(); err != nil || kept.PullMaxMessages != 7 {
+		t.Fatalf("PullMaxMessages set by the caller: got %d, %v", kept.PullMaxMessages, err)
+	}
+}
+
+// One span per batch, a root linked to each publisher's trace, with the size.
+func TestBatchSpanLinksPublishers(t *testing.T) {
+	rec := withRecorder(t)
+	ts := startTestServer(t)
+	done := make(chan int, 4)
+	h := newHarness(t, ts, func(c *RunnerConfig) {
+		c.Handler = nil
+		c.BatchLinger = 200 * time.Millisecond
+		c.BatchHandler = func(ctx context.Context, msgs []jetstream.Msg) {
+			for _, m := range msgs {
+				_ = m.Ack()
+			}
+			done <- len(msgs)
+		}
+	})
+
+	traces := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		ctx, pub := StartPublish(context.Background(), "runner.test")
+		msg := nats.NewMsg("runner.test.msg")
+		msg.Data = []byte(strconv.Itoa(i))
+		Inject(ctx, msg)
+		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, err := h.js.PublishMsg(pctx, msg); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		pub.End()
+		traces[pub.SpanContext().TraceID().String()] = true
+	}
+	total := 0
+	for total < 3 {
+		select {
+		case n := <-done:
+			total += n
+		case <-time.After(5 * time.Second):
+			t.Fatal("messages not handled")
+		}
+	}
+	h.cancel()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		linked, sized := 0, 0
+		for _, s := range rec.Ended() {
+			if s.Name() != "process "+testStream {
+				continue
+			}
+			if s.Parent().IsValid() {
+				t.Fatal("batch span has a parent")
+			}
+			for _, l := range s.Links() {
+				if traces[l.SpanContext.TraceID().String()] {
+					linked++
+				}
+			}
+			for _, a := range s.Attributes() {
+				if a.Key == attribute.Key("messaging.batch.message_count") {
+					sized += int(a.Value.AsInt64())
+				}
+			}
+		}
+		return linked == 3 && sized == 3
+	}, "batch spans link all three publishers and count three messages")
+}

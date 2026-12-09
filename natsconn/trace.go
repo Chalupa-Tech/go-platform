@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -86,6 +87,33 @@ func StartProcess(ctx context.Context, destination string, h nats.Header) (conte
 	return otel.Tracer(tracerName).Start(Extract(ctx, h), "process "+destination,
 		trace.WithSpanKind(trace.SpanKindConsumer),
 		trace.WithAttributes(spanAttrs("process", destination)...),
+	)
+}
+
+// maxBatchLinks bounds the links on a batch span; a batch larger than this
+// links its first maxBatchLinks messages.
+const maxBatchLinks = 128
+
+// StartProcessBatch starts a consumer span named "process <destination>" for
+// a batch of messages. A batch has no single parent: the span is a root,
+// linked to the trace context each message carries (up to maxBatchLinks), and
+// carries the batch size.
+func StartProcessBatch(ctx context.Context, destination string, msgs []jetstream.Msg) (context.Context, trace.Span) {
+	var links []trace.Link
+	for _, m := range msgs {
+		if len(links) == maxBatchLinks {
+			break
+		}
+		if sc := trace.SpanContextFromContext(Extract(context.Background(), m.Headers())); sc.IsValid() {
+			links = append(links, trace.Link{SpanContext: sc})
+		}
+	}
+	attrs := append(spanAttrs("process", destination), attribute.Int("messaging.batch.message_count", len(msgs)))
+	return otel.Tracer(tracerName).Start(ctx, "process "+destination,
+		trace.WithNewRoot(),
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithLinks(links...),
+		trace.WithAttributes(attrs...),
 	)
 }
 
