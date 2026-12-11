@@ -14,10 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `EventsMaxBytes` is 512 MiB, up from 128 MiB.
   At about 25 MB a day (measured 2026-12-11) the old cap held 5.3 of `EVENTS`' 7 days, and with discard-old a store outage longer than that lost events; 512 MiB holds about 20 days, so the 7-day `MaxAge` binds first.
   It takes effect when go-event-feed, the stream's only declarer, takes this release.
+  go-event-feed's `internal/publisher/publisher_test.go` asserts the old 128 MiB and must change with the bump.
+  Rollback: a go-event-feed built on an earlier go-platform re-declares `EVENTS` at 128 MiB on start, and with discard old NATS then evicts everything above 128 MiB at once, consumed or not; once this cap is live, roll go-event-feed back only to a build on this release or later.
 
 ### Removed (market-data phase-23)
 
 - `SubjectPositions` (`market.positions`): nothing published or read it; the feed's positions are in `market.account`.
+  Breaking for source that names it: go-schwab-feed v0.16.0 and earlier do not compile against this release; go-schwab-feed drops the constant in the same phase (v0.17.0).
 
 ## [0.5.0] - 2026-12-09
 
