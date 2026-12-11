@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (market-data phase-23)
+
+- `EventsMaxBytes` is 512 MiB, up from 128 MiB.
+  At about 25 MB a day (measured 2026-12-11) the old cap held 5.3 of `EVENTS`' 7 days, and with discard-old a store outage longer than that lost events; 512 MiB holds about 20 days, so the 7-day `MaxAge` binds first.
+  It takes effect when go-event-feed, the stream's only declarer, takes this release.
+
+### Removed (market-data phase-23)
+
+- `SubjectPositions` (`market.positions`): nothing published or read it; the feed's positions are in `market.account`.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added (market-data phase-29)

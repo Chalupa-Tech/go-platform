@@ -56,7 +56,6 @@ const (
 	SubjectMovers  = "market.movers"
 
 	// Single subjects.
-	SubjectPositions    = "market.positions"
 	SubjectAccount      = "market.account"
 	SubjectOrders       = "market.orders"
 	SubjectTransactions = "market.transactions"
@@ -90,7 +89,7 @@ func MoversSubject(index string) string { return SubjectMovers + "." + index }
 const (
 	Events           = "EVENTS"
 	EventsMaxAge     = 7 * 24 * time.Hour
-	EventsMaxBytes   = 128 * 1024 * 1024 // 128 MiB
+	EventsMaxBytes   = 512 * 1024 * 1024 // 512 MiB: about 20 days at the 25 MB a day measured on 2026-12-11, so MaxAge binds first
 	EventsDuplicates = 2 * time.Minute
 	// EventsAll matches every event subject.
 	EventsAll = "events.>"
