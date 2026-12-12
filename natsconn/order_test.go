@@ -2,7 +2,9 @@ package natsconn
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,41 +39,56 @@ func newOpenRunner(t *testing.T) *runner {
 	return &runner{cfg: cfg, js: js, log: cfg.Logger, metrics: runnerMetricsFor(cfg.name())}
 }
 
+// countingJS counts the consumers asked of the server.
+type countingJS struct {
+	jetstream.JetStream
+	creations int
+}
+
+func (c *countingJS) CreateOrUpdateConsumer(ctx context.Context, stream string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	c.creations++
+	return c.JetStream.CreateOrUpdateConsumer(ctx, stream, cfg)
+}
+
 // open's doc comment: "recreate marks a recovery from a terminal error: it
 // pauses first and is counted." So the first open neither pauses nor counts.
 //
-// The first open's pause step is an hour: an open that paused would outlast its
-// context and return no iterator, with no bound on how fast the server has to
-// answer. The recovery's bound is a lower one (the pause is drawn from the upper
-// half of the step, see backoff), which a slow machine cannot break.
+// No duration is measured. A pause is made an hour long and cut off by its
+// context: whether the consumer was asked for by then says whether open asked
+// before or after pausing. The first open's context only bounds the failure.
 func TestOpenFirstOpenDoesNotPauseButRecoveryDoes(t *testing.T) {
 	r := newOpenRunner(t)
+	js := &countingJS{JetStream: r.js}
+	r.js = js
 	recoveries := func() float64 { return testutil.ToFloat64(r.metrics.recreation) }
 	before := recoveries()
-
-	r.backoff = newBackoff(time.Hour, time.Hour)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	iter, err := r.open(ctx, false)
-	if err != nil || iter == nil {
-		t.Fatalf("first open: iter=%v err=%v, want an iterator without a backoff pause", iter, err)
+	open := func(recreate bool, step, within time.Duration) (jetstream.MessagesContext, error) {
+		r.backoff = newBackoff(step, step)
+		ctx, cancel := context.WithTimeout(context.Background(), within)
+		defer cancel()
+		iter, err := r.open(ctx, recreate)
+		if iter != nil {
+			iter.Stop()
+		}
+		return iter, err
 	}
-	iter.Stop()
+
+	iter, err := open(false, time.Hour, 20*time.Second)
+	if err != nil || iter == nil || js.creations != 1 {
+		t.Fatalf("first open: iter=%v err=%v creations=%d, want an iterator without a backoff pause", iter, err, js.creations)
+	}
 	if n := recoveries() - before; n != 0 {
 		t.Errorf("first open counted %v recoveries, want 0", n)
 	}
 
-	const step = 600 * time.Millisecond
-	r.backoff = newBackoff(step, step)
-	start := time.Now()
-	iter, err = r.open(ctx, true)
-	took := time.Since(start)
-	if err != nil || iter == nil {
-		t.Fatalf("recovery open: iter=%v err=%v", iter, err)
+	iter, err = open(true, time.Hour, 100*time.Millisecond)
+	if err != nil || iter != nil || js.creations != 1 {
+		t.Fatalf("recovery cut off in its pause: iter=%v err=%v creations=%d, want none, no error and no consumer asked for", iter, err, js.creations-1)
 	}
-	iter.Stop()
-	if took < step/2 {
-		t.Errorf("recovery open took %s, want at least %s of backoff first", took, step/2)
+
+	iter, err = open(true, time.Millisecond, 20*time.Second)
+	if err != nil || iter == nil || js.creations != 2 {
+		t.Fatalf("recovery open: iter=%v err=%v creations=%d", iter, err, js.creations)
 	}
 	if n := recoveries() - before; n != 1 {
 		t.Errorf("recovery counted %v times, want 1", n)
@@ -80,13 +97,31 @@ func TestOpenFirstOpenDoesNotPauseButRecoveryDoes(t *testing.T) {
 
 // RunnerConfig.BatchHandler's doc, which ProcessBatch shares: "With more than
 // one message unacked, delivery order is not handling order across failures: a
-// redelivered message can arrive after later ones". The first of three messages
-// is retried once: the other two are handled before it comes again.
+// redelivered message can arrive after later ones". Retry's doc: "a message to
+// deliver again after delay".
 //
-// The retry delay is how long the two later messages have to be published and
-// handled, which takes milliseconds.
+// Three messages are in the stream before the runner starts. The first is
+// retried after an hour, so it cannot come again by itself within the test, and
+// the other two are handled while its retry is pending. The delayed NAK is read
+// off the consumer's ack subject, in the server's `-NAK {"delay": ns}` form,
+// and the test then ends the hour with a plain NAK of its own.
 func TestRetriedMessageIsHandledAfterLaterOnes(t *testing.T) {
 	ts := startTestServer(t)
+	conn := connect(t, ts)
+	js, err := jetstream.New(conn.Conn)
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	setupStream(t, js)
+	publishPayloads(t, &harness{js: js}, "first", "second", "third")
+	settles, err := conn.SubscribeSync("$JS.ACK." + testStream + "." + testConsumer + ".>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
 	var mu sync.Mutex
 	var handled []string
 	seen := func() []string {
@@ -102,16 +137,45 @@ func TestRetriedMessageIsHandledAfterLaterOnes(t *testing.T) {
 			defer mu.Unlock()
 			handled = append(handled, string(msgs[0].Data()))
 			if len(handled) == 1 {
-				return []Outcome{Retry(2*time.Second, errDown)}
+				return []Outcome{Retry(time.Hour, errDown)}
 			}
 			return []Outcome{Written()}
 		}
 	})
-	publishPayloads(t, h, "first", "second", "third")
-	waitUntil(t, 10*time.Second, func() bool { return len(seen()) >= 4 }, "three messages handled and the retried one again")
 
-	want := []string{"first", "second", "third", "first"}
-	if got := seen(); !slices.Equal(got, want) {
+	// The runner's first settle is that of the message it handled first.
+	nak, err := settles.NextMsg(10 * time.Second)
+	if err != nil {
+		t.Fatalf("no settle of the retried message: %v", err)
+	}
+	var opts struct {
+		Delay time.Duration `json:"delay"`
+	}
+	body, isNak := strings.CutPrefix(string(nak.Data), "-NAK ")
+	if !isNak || json.Unmarshal([]byte(body), &opts) != nil || opts.Delay != time.Hour {
+		t.Fatalf("the retried message was settled with %q, want a NAK delayed by 1h", nak.Data)
+	}
+
+	// Later messages are handled and acked, the first is still pending.
+	waitUntil(t, 10*time.Second, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, err := h.js.Consumer(ctx, testStream, testConsumer)
+		if err != nil {
+			return false
+		}
+		info, err := c.Info(ctx)
+		return err == nil && len(seen()) >= 3 && info.NumAckPending == 1 && info.NumPending == 0
+	}, "the two later messages acked, the first pending")
+	if got, want := seen(), []string{"first", "second", "third"}; !slices.Equal(got, want) {
+		t.Fatalf("handled %v while the retry was pending, want %v", got, want)
+	}
+
+	if err := conn.Publish(nak.Subject, []byte("-NAK")); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 10*time.Second, func() bool { return len(seen()) >= 4 }, "the retried message handled again")
+	if got, want := seen(), []string{"first", "second", "third", "first"}; !slices.Equal(got, want) {
 		t.Fatalf("handled %v, want %v", got, want)
 	}
 }

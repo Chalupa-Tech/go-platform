@@ -4,6 +4,7 @@
 package bao
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -197,6 +198,11 @@ func (c *Client) authenticate() error {
 func is403(err error) bool {
 	if err == nil {
 		return false
+	}
+	// A 403 whose body is over the limit has no ResponseError.
+	var tooLarge responseTooLargeError
+	if errors.As(err, &tooLarge) {
+		return tooLarge.status == http.StatusForbidden
 	}
 	if respErr, ok := err.(*openbao.ResponseError); ok {
 		return respErr.StatusCode == http.StatusForbidden

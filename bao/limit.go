@@ -14,7 +14,15 @@ import (
 // six.
 const maxResponseBytes = 8 << 20
 
-var errResponseTooLarge = fmt.Errorf("bao: response body is over the %d byte limit", maxResponseBytes)
+// responseTooLargeError is the read error of a body over maxResponseBytes. It
+// keeps the response's status: for an error status the library returns the
+// read error in place of its openbao.ResponseError, and a 403 must still be
+// seen as one (see is403).
+type responseTooLargeError struct{ status int }
+
+func (e responseTooLargeError) Error() string {
+	return fmt.Sprintf("bao: response body is over the %d byte limit (HTTP status %d)", maxResponseBytes, e.status)
+}
 
 // cappedTransport makes reading a response body past maxResponseBytes fail.
 type cappedTransport struct{ base http.RoundTripper }
@@ -24,18 +32,19 @@ func (t cappedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return resp, err
 	}
-	resp.Body = &cappedBody{ReadCloser: resp.Body, left: maxResponseBytes}
+	resp.Body = &cappedBody{ReadCloser: resp.Body, status: resp.StatusCode, left: maxResponseBytes}
 	return resp, nil
 }
 
 type cappedBody struct {
 	io.ReadCloser
-	left int64 // bytes still allowed; -1 once the body has gone over
+	status int
+	left   int64 // bytes still allowed; -1 once the body has gone over
 }
 
 func (b *cappedBody) Read(p []byte) (int, error) {
 	if b.left < 0 {
-		return 0, errResponseTooLarge
+		return 0, responseTooLargeError{b.status}
 	}
 	// One byte past the limit is asked for, which tells a body that ends at
 	// the limit from a longer one.
@@ -45,7 +54,7 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if int64(n) > b.left {
 		n, b.left = int(b.left), -1
-		return n, errResponseTooLarge
+		return n, responseTooLargeError{b.status}
 	}
 	b.left -= int64(n)
 	return n, err

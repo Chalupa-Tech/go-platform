@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (platform phase-115a)
 
-- `bao` refuses an OpenBao response body over 8 MiB: reading past the limit fails with `bao: response body is over the 8388608 byte limit`.
+- `bao` refuses an OpenBao response body over 8 MiB: reading past the limit fails with `bao: response body is over the 8388608 byte limit (HTTP status <n>)`.
   It applies to every response `bao` reads (secret reads and writes, logins, error responses); before, a body was read whole, whatever its size.
   A refused write response reports an error although the server may have stored the write.
+  A 403 over the limit is still treated as a 403: with Kubernetes auth the client logs in again and retries once.
 
 ### Tests (platform phase-115a)
 

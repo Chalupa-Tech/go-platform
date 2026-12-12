@@ -1,11 +1,13 @@
 package bao
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,11 +16,15 @@ import (
 // change of the constant fails these tests.
 const documentedLimit = 8 << 20
 
-// sizedBody is json followed by spaces up to n bytes, so the whole body
-// decodes and only its length can refuse it. read counts the bytes taken.
+// sizedBody is json padded with spaces to n bytes, so the whole body decodes
+// and only its length can refuse it. The spaces follow the json, so a body cut
+// short still decodes, unless jsonLast puts them first and the json's last
+// byte is the body's. eofWithData returns io.EOF with the final bytes, as an
+// io.Reader may, instead of on the next call. read counts the bytes taken.
 type sizedBody struct {
-	json    string
-	n, read int
+	json                  string
+	n, read               int
+	jsonLast, eofWithData bool
 }
 
 func (b *sizedBody) Read(p []byte) (int, error) {
@@ -26,13 +32,20 @@ func (b *sizedBody) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	p = p[:min(len(p), b.n-b.read)]
+	start := 0
+	if b.jsonLast {
+		start = b.n - len(b.json)
+	}
 	for i := range p {
 		p[i] = ' '
-		if at := b.read + i; at < len(b.json) {
+		if at := b.read + i - start; at >= 0 && at < len(b.json) {
 			p[i] = b.json[at]
 		}
 	}
 	b.read += len(p)
+	if b.eofWithData && b.read == b.n {
+		return len(p), io.EOF
+	}
 	return len(p), nil
 }
 
@@ -57,6 +70,7 @@ const secretJSON = `{"data":{"data":{"key":"value"}}}`
 
 func sizedClient(t *testing.T, rt http.RoundTripper) *Client {
 	t.Helper()
+	cleanBaoEnv(t)
 	c, err := New(Config{Address: "http://openbao.test", Token: "test-token", transport: rt, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -74,23 +88,27 @@ func short(err error) string {
 	return s[:min(len(s), 300)]
 }
 
-// CHANGELOG: a response body of 8 MiB is read.
+// CHANGELOG: a response body of 8 MiB is read, all of it: its last byte closes
+// the JSON.
 func TestResponseBodyAtTheLimitIsRead(t *testing.T) {
-	body := &sizedBody{json: secretJSON, n: documentedLimit}
-	data, err := sizedClient(t, oneResponse{http.StatusOK, body}).ReadSecret("secret/data/app")
-	if err != nil {
-		t.Fatalf("ReadSecret of a body at the limit: %s", short(err))
-	}
-	if data["key"] != "value" || body.read != documentedLimit {
-		t.Fatalf("data = %v after %d bytes", data, body.read)
+	for name, eofWithData := range map[string]bool{"EOF after the data": false, "EOF with the data": true} {
+		t.Run(name, func(t *testing.T) {
+			body := &sizedBody{json: secretJSON, n: documentedLimit, jsonLast: true, eofWithData: eofWithData}
+			data, err := sizedClient(t, oneResponse{http.StatusOK, body}).ReadSecret("secret/data/app")
+			if err != nil {
+				t.Fatalf("ReadSecret of a body at the limit: %s", short(err))
+			}
+			if data["key"] != "value" || body.read != documentedLimit {
+				t.Fatalf("data = %v after %d bytes", data, body.read)
+			}
+		})
 	}
 }
 
-// CHANGELOG: a body over 8 MiB is refused with an error naming the limit, on
-// every response bao reads, and no more than the limit and the one byte that
-// shows it is longer is taken from it.
+// CHANGELOG: a body over 8 MiB is refused with an error naming the limit and
+// the status, on every response bao reads, and no more than the limit and the
+// one byte that shows it is longer is taken from it.
 func TestResponseBodyOverTheLimitIsRefused(t *testing.T) {
-	const want = "response body is over the 8388608 byte limit"
 	jwt := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(jwt, []byte("sa-jwt"), 0o600); err != nil {
 		t.Fatal(err)
@@ -118,16 +136,77 @@ func TestResponseBodyOverTheLimitIsRefused(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			body := &sizedBody{json: tc.json, n: documentedLimit + 1}
-			err := tc.call(sizedClient(t, oneResponse{tc.status, body}))
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("error = %s, want %q", short(err), want)
+			want := fmt.Sprintf("response body is over the 8388608 byte limit (HTTP status %d)", tc.status)
+			for _, over := range []struct {
+				n           int
+				eofWithData bool
+			}{
+				{documentedLimit + 1, false},
+				{documentedLimit + 1, true},
+				{2 * documentedLimit, false},
+			} {
+				body := &sizedBody{json: tc.json, n: over.n, eofWithData: over.eofWithData}
+				err := tc.call(sizedClient(t, oneResponse{tc.status, body}))
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%d bytes (EOF with data %v): error = %s, want %q", over.n, over.eofWithData, short(err), want)
+				}
+				if body.read > documentedLimit+1 {
+					t.Errorf("%d bytes: read %d of the body, want at most %d", over.n, body.read, documentedLimit+1)
+				}
+			}
+		})
+	}
+}
+
+// Client's doc: "When using K8s auth, it automatically re-authenticates on 403
+// errors." A 403 stays one when its body is over the limit; another status
+// over the limit is not one.
+func TestOversizedForbiddenResponseLogsInAgain(t *testing.T) {
+	cleanBaoEnv(t)
+	jwt := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(jwt, []byte("sa-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		status int
+		tokens []string // the token of each read
+	}{
+		"403": {http.StatusForbidden, []string{"token-1", "token-2"}},
+		"400": {http.StatusBadRequest, []string{"token-1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logins := 0
+			var tokens []string
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
+				logins++
+				_, _ = fmt.Fprintf(w, `{"auth":{"client_token":"token-%d"}}`, logins)
+			})
+			mux.HandleFunc("/v1/secret/data/app", func(w http.ResponseWriter, r *http.Request) {
+				token := r.Header.Get("X-Vault-Token")
+				tokens = append(tokens, token)
+				if token == "token-1" {
+					w.WriteHeader(tc.status)
+					_, _ = io.Copy(w, &sizedBody{json: `{"errors":["refused"]}`, n: documentedLimit + 1})
+					return
+				}
+				_, _ = io.WriteString(w, secretJSON)
+			})
+			srv := newFakeServer(mux)
+			c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: jwt, transport: srv, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			if err != nil {
+				t.Fatalf("New: %v", err)
 			}
 
-			body = &sizedBody{json: tc.json, n: 2 * documentedLimit}
-			_ = tc.call(sizedClient(t, oneResponse{tc.status, body}))
-			if body.read > documentedLimit+1 {
-				t.Fatalf("read %d bytes of the body, want at most %d", body.read, documentedLimit+1)
+			data, err := c.ReadSecret("secret/data/app")
+			if tc.status == http.StatusForbidden && (err != nil || data["key"] != "value") {
+				t.Fatalf("ReadSecret = %v, %s; want the secret after a re-login", data, short(err))
+			}
+			if tc.status != http.StatusForbidden && err == nil {
+				t.Fatal("an oversized error response was not returned")
+			}
+			if logins != len(tc.tokens) || !slices.Equal(tokens, tc.tokens) {
+				t.Fatalf("logins = %d, reads with %v; want %d logins and reads with %v", logins, tokens, len(tc.tokens), tc.tokens)
 			}
 		})
 	}

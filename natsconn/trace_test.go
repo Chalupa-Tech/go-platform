@@ -16,11 +16,22 @@ import (
 )
 
 // withRecorder installs a recording tracer provider and the W3C propagator
-// for one test.
+// for one test. The sampler and the span limits are set here, so that OTEL_
+// variables in the environment do not change what is recorded.
 func withRecorder(t *testing.T) *tracetest.SpanRecorder {
 	t.Helper()
 	rec := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		// Literal values: NewSpanLimits reads the environment.
+		sdktrace.WithRawSpanLimits(sdktrace.SpanLimits{
+			AttributeValueLengthLimit:   -1,
+			AttributeCountLimit:         128,
+			EventCountLimit:             128,
+			LinkCountLimit:              128,
+			AttributePerEventCountLimit: 128,
+			AttributePerLinkCountLimit:  128,
+		}))
 	prevTP, prevProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
