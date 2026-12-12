@@ -95,7 +95,7 @@ func terminatedAdvisories(t *testing.T, h *harness) func() []string {
 	t.Helper()
 	var mu sync.Mutex
 	var reasons []string
-	sub, err := h.conn.Conn.Subscribe("$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED."+testStream+"."+testConsumer, func(m *nats.Msg) {
+	sub, err := h.conn.Subscribe("$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED."+testStream+"."+testConsumer, func(m *nats.Msg) {
 		var a struct {
 			Reason string `json:"reason"`
 		}
