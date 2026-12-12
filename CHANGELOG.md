@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (platform phase-115a)
+
+- `bao` refuses an OpenBao response body over 8 MiB: reading past the limit fails with `bao: response body is over the 8388608 byte limit`.
+  It applies to every response `bao` reads (secret reads and writes, logins, error responses); before, a body was read whole, whatever its size.
+  A refused write response reports an error although the server may have stored the write.
+
+### Tests (platform phase-115a)
+
+- `natsconn`: the first open of a consumer neither pauses nor counts as a recovery, and a recovery does both.
+- `natsconn`: a message that is retried is handled after messages published after it.
+
 ## [0.7.0] - 2026-12-12
 
 ### Added (market-data phase-32)

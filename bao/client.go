@@ -79,9 +79,10 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("creating vault client: %w", err)
 	}
 
-	// Wrap the Vault HTTP client transport for OTel span propagation.
+	// Wrap the Vault HTTP client transport for OTel span propagation, and cap
+	// every response body. The login clients share this HTTP client.
 	if vaultCfg.HttpClient != nil {
-		vaultCfg.HttpClient.Transport = telemetry.Transport(vaultCfg.HttpClient.Transport)
+		vaultCfg.HttpClient.Transport = cappedTransport{telemetry.Transport(vaultCfg.HttpClient.Transport)}
 	}
 
 	raw, err := openbao.NewClient(vaultCfg)
