@@ -44,8 +44,10 @@ func Items() Decoded { return Decoded{kind: decodedItems} }
 
 // Later says the message is applied by apply once every item of the batch
 // is written, in delivery order with the batch's other Later messages; its
-// outcome is apply's. After a transient write failure apply is not called
-// and the message is retried. The guarantee is per batch: a retried item
+// outcome is apply's, and each Later message is applied whatever the
+// others' outcomes: they must not depend on one another. After a transient
+// write failure apply is not called and the message is retried. The
+// guarantee is per batch: a retried item
 // can come back after its Later message, alone, so apply judges from what
 // is stored (as a run counts its stored rows), never from the batch.
 func Later(apply func(ctx context.Context) Outcome) Decoded {
@@ -70,9 +72,10 @@ type SinkConfig[T any] struct {
 	Decode func(msg Message, dst []T) ([]T, Decoded)
 	// Write stores items in one transaction, all or none. It must be
 	// idempotent per item (an item delivered again adds nothing) and must
-	// not keep items after it returns. It gets a copy, so changing it (as
-	// normalising values in place) cannot misdirect the halving after a
-	// refusal. Required.
+	// not keep items after it returns. It gets a shallow copy, so changing
+	// the items' own fields (as normalising values in place) cannot
+	// misdirect the halving after a refusal; anything reachable through an
+	// item (pointers, maps, slices) is shared and read-only. Required.
 	Write func(ctx context.Context, items []T) error
 	// Permanent reports whether a Write error is one no retry can fix, such
 	// as the database refusing a value. The sink then writes each half of
@@ -226,7 +229,11 @@ func (s *Sink[T]) Handle(ctx context.Context, msgs []Message) []Outcome {
 		// an empty slice at the end of the buffer, capped at the message
 		// limit, so it can neither change another message's items nor grow
 		// the buffer past the bound.
-		room := buf[start:start]
+		// Unbounded, room has no capacity: Decode allocates and the sink
+		// copies, so no decode sees a slot an earlier one wrote. Bounded,
+		// the slots no item was accepted into are cleared after every
+		// decision (end of the loop).
+		room := buf[start:start:start]
 		if s.cfg.MaxItems > 0 {
 			room = buf[start:start:min(cap(buf), start+s.cfg.MaxItemsPerMessage)]
 		}
@@ -267,6 +274,12 @@ func (s *Sink[T]) Handle(ctx context.Context, msgs []Message) []Outcome {
 			if k := d.out.Kind(); k == OutcomeRetry || k == OutcomeUnset {
 				unresolved = true
 			}
+		}
+		// Clear the slots of room that hold no accepted item, so a value a
+		// decode left there (a row it gave up on) cannot reach the next
+		// message's items.
+		if accepted := len(buf) - start; accepted < cap(room) {
+			clear(room[accepted:cap(room)])
 		}
 	}
 	if failed == nil {

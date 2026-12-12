@@ -2,6 +2,7 @@ package natsconn
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -420,6 +421,48 @@ func TestSinkRefusalFindsTheRightMessageWhenWriteReorders(t *testing.T) {
 	got := s.Handle(context.Background(), []Message{testMsg{"rows", "a"}, testMsg{"rows", "b"}, testMsg{"rows", "c"}})
 	if !slices.Equal(kinds(got), []OutcomeKind{OutcomeTerminated, OutcomeWritten, OutcomeWritten}) || !slices.Equal(st.keys(), []string{"b", "c"}) {
 		t.Fatalf("outcomes %v, stored %v: the refusal must land on the message holding a", got, st.keys())
+	}
+}
+
+// row is an item with a field a later message may leave out.
+type row struct {
+	Key  string `json:"key"`
+	Note string `json:"note"`
+}
+
+func TestSinkDecodeNeverSeesAnEarlierDecodesSlot(t *testing.T) {
+	for _, bounded := range []bool{false, true} {
+		var written []row
+		cfg := SinkConfig[row]{
+			Logger: discardLogger(),
+			// Unmarshal into the next slot in place, as a decoder may; a
+			// message that fails part way is given up with its slot written.
+			Decode: func(msg Message, dst []row) ([]row, Decoded) {
+				if len(dst) < cap(dst) {
+					dst = dst[:len(dst)+1] // reuse the slot as it is
+				} else {
+					dst = append(dst, row{})
+				}
+				if err := json.Unmarshal(msg.Data(), &dst[len(dst)-1]); err != nil {
+					return dst[:len(dst)-1], Final(Terminated("decode", err))
+				}
+				return dst, Items()
+			},
+			Write: func(_ context.Context, items []row) error { written = append(written, items...); return nil },
+		}
+		if bounded {
+			cfg.MaxItems, cfg.MaxItemsPerMessage = 10, 1
+		}
+		s, err := NewSink(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.Handle(context.Background(), []Message{
+			testMsg{"rows", `{"note":"from the bad row","key":5}`}, testMsg{"rows", `{"key":"b"}`},
+		})
+		if got[0].Kind() != OutcomeTerminated || got[1].Kind() != OutcomeWritten || len(written) != 1 || written[0] != (row{Key: "b"}) {
+			t.Fatalf("bounded %v: outcomes %v, written %+v: the second row must not carry the first one's note", bounded, got, written)
+		}
 	}
 }
 
