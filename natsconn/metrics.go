@@ -35,6 +35,16 @@ var (
 		Name: "natsconn_consumer_recreations_total",
 		Help: "Times a consume runner recreated its consumer and iterator after a terminal error.",
 	}, []string{"consumer"})
+
+	messagesSettledTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "natsconn_messages_settled_total",
+		Help: "Outcomes a consume runner settled messages from, by outcome (written, skipped, retry, terminated, unset: the handler gave none); counted when the Ack, Nak or Term is sent, which the server does not confirm, and a failed call is also counted in natsconn_settle_errors_total.",
+	}, []string{"consumer", "outcome"})
+
+	settleErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "natsconn_settle_errors_total",
+		Help: "Ack, Nak or Term calls that failed; the server redelivers those messages after their ack wait.",
+	}, []string{"consumer"})
 )
 
 type connMetrics struct {

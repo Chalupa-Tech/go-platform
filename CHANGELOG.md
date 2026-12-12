@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+### Added (market-data phase-32)
+
+- `natsconn.Outcome`: what a handler decided for a message: `Written`, `Skipped(reason, err)`, `Retry(delay, err)` or `Terminated(reason, err)`.
+  The zero `Outcome` is unset, never success: the message is retried after `DefaultRetryDelay` (5 s), logged at error level and counted as `unset`.
+- `RunnerConfig.Process` and `RunnerConfig.ProcessBatch` return outcomes, and the runner settles each message from its outcome: Ack for written and skipped, `NakWithDelay` for retry, `TermWithReason` for terminated (the server stops redelivering, removes the message from a work-queue stream as an ack would, and publishes a `MSG_TERMINATED` advisory with the reason if it is a word of lower-case letters, digits and underscores up to 64 bytes, else `terminated`; the error, which can quote the message's data, stays in the handler's logs).
+  A batch result shorter than the batch leaves the missing messages unset, and the handler gets a copy of the batch slice, so reordering it cannot pair an outcome with another message.
+  `Process`, like batch mode, refuses a finite `Consumer.MaxDeliver`: a Retry promises the message comes again.
+  New metrics: `natsconn_messages_settled_total{consumer,outcome}` and `natsconn_settle_errors_total{consumer}`.
+- `natsconn.Sink[T]` (`NewSink(SinkConfig[T])`): a `ProcessBatch` for consumers that write a batch's items in one transaction.
+  `Decode` appends a message's items to an empty slice of the sink's storage (capped at `MaxItemsPerMessage`, so it cannot reach other messages' items or grow past the bound), or defers the message to after the write (`Later`), or settles it at once (`Final`); a message given no decision, or items with `Later` or `Final`, is left unset and its items dropped.
+  `Later` holds per batch: a retried item can come back after its `Later` message, so `apply` judges from what is stored.
+  `Write` stores the items, all or none, must be idempotent per item, and must not keep them; it gets a shallow copy, so normalising the items' own fields cannot misdirect the halving after a refusal (the copy adds up to `MaxItems` items while a write runs), and what is reachable through an item is read-only.
+  No `Decode` sees a slot an earlier decode wrote: unbounded, it appends into a fresh slice that the sink copies; bounded, the unused slots are cleared after each message.
+  `Later` messages are applied independently of one another's outcomes.
+  A write the database refuses for one message's data (`Permanent`) is halved down to that message, which `Refused` settles as terminated or skipped (any other outcome is taken as terminated; default `rejected`).
+  A transient failure retries every message not yet written and every `Later` message, without applying any, and so does a message that `Decode` left to come again.
+  Optional: `Order` (write order of the batch's item messages by their first item), or `MaxItems` and `MaxItemsPerMessage` (the decoded items held at once; a bigger message is terminated as `too_many_items`), not both; `OnRetry`, `RetryDelay`, `Timeout`.
+
+### Deprecated (market-data phase-32)
+
+- `RunnerConfig.Handler` and `RunnerConfig.BatchHandler`, in favour of `Process` and `ProcessBatch`: a handler that settles its own messages can leave one unsettled, and its outcomes are not counted.
+  They keep working; they go once the remaining consumers have moved.
+
 ### Fixed (platform phase-114d)
 
 - `telemetry.Transport(nil)` wraps a copy of `http.DefaultTransport` taken at its first call instead of the default itself: Go's settings and whatever the program set on the default before then (a proxy, a CA), plus a 3-minute `ResponseHeaderTimeout` (`telemetry.ResponseHeaderTimeout`).
