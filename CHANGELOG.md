@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (platform phase-114d)
+
+- `telemetry.Transport(nil)` wraps a copy of `http.DefaultTransport` taken at its first call instead of the default itself: Go's settings and whatever the program set on the default before then (a proxy, a CA), plus a 3-minute `ResponseHeaderTimeout` (`telemetry.ResponseHeaderTimeout`).
+  A client that sets no `Timeout` no longer waits for ever on a server that sends no headers, and the deadline does not reach other users of the default.
+  Every caller found sets its own `Timeout` (the longest is 120 s), and for those the client's deadline still decides.
+  This is the site the shared Semgrep rule `default-transport-or-client` reports, which `go-ci-reusable.yml` now runs.
+
 ## [0.6.0] - 2026-12-11
 
 ### Changed (market-data phase-23)
