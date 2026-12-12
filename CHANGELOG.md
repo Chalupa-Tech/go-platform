@@ -13,12 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `natsconn.Outcome`: what a handler decided for a message: `Written`, `Skipped(reason, err)`, `Retry(delay, err)` or `Terminated(reason, err)`.
   The zero `Outcome` is unset, never success: the message is retried after `DefaultRetryDelay` (5 s), logged at error level and counted as `unset`.
-- `RunnerConfig.Process` and `RunnerConfig.ProcessBatch` return outcomes, and the runner settles each message from its outcome: Ack for written and skipped, `NakWithDelay` for retry, `TermWithReason` for terminated (the server stops redelivering, removes the message from a work-queue stream as an ack would, and publishes a `MSG_TERMINATED` advisory with the reason word, cut to 256 bytes; the error, which can quote the message's data, stays in the handler's logs).
+- `RunnerConfig.Process` and `RunnerConfig.ProcessBatch` return outcomes, and the runner settles each message from its outcome: Ack for written and skipped, `NakWithDelay` for retry, `TermWithReason` for terminated (the server stops redelivering, removes the message from a work-queue stream as an ack would, and publishes a `MSG_TERMINATED` advisory with the reason if it is a word of lower-case letters, digits and underscores up to 64 bytes, else `terminated`; the error, which can quote the message's data, stays in the handler's logs).
   A batch result shorter than the batch leaves the missing messages unset, and the handler gets a copy of the batch slice, so reordering it cannot pair an outcome with another message.
   `Process`, like batch mode, refuses a finite `Consumer.MaxDeliver`: a Retry promises the message comes again.
   New metrics: `natsconn_messages_settled_total{consumer,outcome}` and `natsconn_settle_errors_total{consumer}`.
 - `natsconn.Sink[T]` (`NewSink(SinkConfig[T])`): a `ProcessBatch` for consumers that write a batch's items in one transaction.
-  `Decode` appends a message's items, or defers the message to after the write (`Later`), or settles it at once (`Final`); a message given no decision, or items with `Later` or `Final`, is left unset and its items dropped.
+  `Decode` appends a message's items to an empty slice of the sink's storage (capped at `MaxItemsPerMessage`, so it cannot reach other messages' items or grow past the bound), or defers the message to after the write (`Later`), or settles it at once (`Final`); a message given no decision, or items with `Later` or `Final`, is left unset and its items dropped.
+  `Later` holds per batch: a retried item can come back after its `Later` message, so `apply` judges from what is stored.
   `Write` stores the items, all or none, must be idempotent per item, and must not modify or keep them.
   A write the database refuses for one message's data (`Permanent`) is halved down to that message, which `Refused` settles as terminated or skipped (any other outcome is taken as terminated; default `rejected`).
   A transient failure retries every message not yet written and every `Later` message, without applying any, and so does a message that `Decode` left to come again.

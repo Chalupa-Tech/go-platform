@@ -383,6 +383,31 @@ func TestSinkKeepsTheBoundWhenDecodeOverruns(t *testing.T) {
 	}
 }
 
+func TestSinkDecodeCannotReachOtherMessagesItems(t *testing.T) {
+	for _, bounded := range []bool{false, true} {
+		st := newKeyStore()
+		s := newTestSink(t, st, func(c *SinkConfig[string]) {
+			if bounded {
+				c.MaxItems, c.MaxItemsPerMessage = 10, 3
+			}
+			c.Decode = func(msg Message, dst []string) ([]string, Decoded) {
+				if msg.Subject() == "evil" {
+					full := dst[:cap(dst)]
+					for i := range full {
+						full[i] = "evil"
+					}
+					return dst, Final(Skipped("version", nil))
+				}
+				return decodeTest(msg, dst)
+			}
+		})
+		got := s.Handle(context.Background(), []Message{testMsg{"rows", "a,b"}, testMsg{"evil", ""}, testMsg{"rows", "c"}})
+		if !slices.Equal(kinds(got), []OutcomeKind{OutcomeWritten, OutcomeSkipped, OutcomeWritten}) || !slices.Equal(st.keys(), []string{"a", "b", "c"}) {
+			t.Fatalf("bounded %v: outcomes %v, stored %v", bounded, got, st.keys())
+		}
+	}
+}
+
 // delivery is one delivery of a message in the generator's stream.
 type delivery struct {
 	msg testMsg

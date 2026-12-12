@@ -15,7 +15,7 @@ const DefaultRetryDelay = 5 * time.Second
 
 // maxTermReason bounds the reason sent with a Term, which the server
 // copies into its advisory.
-const maxTermReason = 256
+const maxTermReason = 64
 
 // OutcomeKind is what happened to a message.
 type OutcomeKind int
@@ -86,7 +86,9 @@ func Retry(delay time.Duration, err error) Outcome {
 }
 
 // Terminated is the outcome of a message that can never succeed: bad data,
-// or data the database refuses. reason is a short, low-cardinality word.
+// or data the database refuses. reason is a short, low-cardinality word
+// (lower-case letters, digits, underscores), which the server's advisory
+// carries; any other reason is sent as "terminated".
 func Terminated(reason string, err error) Outcome {
 	return Outcome{kind: OutcomeTerminated, reason: reason, err: err}
 }
@@ -118,18 +120,27 @@ func (o Outcome) String() string {
 }
 
 // termReason is the reason sent with a Term, which the server publishes in
-// its advisory: the outcome's reason word only, cut to maxTermReason bytes.
-// The error, which can quote the message's data, stays in the handler's
-// logs.
+// its advisory: the outcome's reason if it is a reason word (lower-case
+// letters, digits and underscores, at most maxTermReason bytes), else
+// "terminated". The error, and any reason that could quote the message's
+// data, stays in the handler's logs.
 func (o Outcome) termReason() string {
-	s := o.reason
-	if s == "" {
-		s = "terminated"
+	if !reasonWord(o.reason) {
+		return "terminated"
 	}
-	if len(s) > maxTermReason {
-		s = s[:maxTermReason]
+	return o.reason
+}
+
+func reasonWord(s string) bool {
+	if s == "" || len(s) > maxTermReason {
+		return false
 	}
-	return s
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // settler settles messages from outcomes for one consumer.

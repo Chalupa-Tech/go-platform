@@ -36,7 +36,7 @@ func (m *settleMsg) TermWithReason(r string) error {
 func TestSettleEachOutcome(t *testing.T) {
 	const consumer = "settle-test"
 	s := newSettler(consumer, discardLogger())
-	long := strings.Repeat("x", 400)
+	long := strings.Repeat("x", maxTermReason+1)
 	for _, tc := range []struct {
 		o    Outcome
 		want string
@@ -47,7 +47,9 @@ func TestSettleEachOutcome(t *testing.T) {
 		{Retry(0, errDown), "nak 5s"},
 		// The advisory carries the reason word only: the error can quote the message's data.
 		{Terminated("decode", errors.New("bad json: symbol SECRET")), "term decode"},
-		{Terminated(long, nil), "term " + long[:maxTermReason]},
+		{Terminated(long, nil), "term terminated"},
+		{Terminated("bad symbol AAPL", nil), "term terminated"},
+		{Terminated("too_many_items", nil), "term too_many_items"},
 		{Terminated("", errors.New("x")), "term terminated"},
 		{Outcome{}, "nak 5s"},
 	} {
@@ -57,7 +59,7 @@ func TestSettleEachOutcome(t *testing.T) {
 			t.Errorf("%v settled as %v, want %q", tc.o, m.calls, tc.want)
 		}
 	}
-	for kind, want := range map[string]float64{"written": 1, "skipped": 1, "retry": 2, "terminated": 3, "unset": 1} {
+	for kind, want := range map[string]float64{"written": 1, "skipped": 1, "retry": 2, "terminated": 5, "unset": 1} {
 		if got := testutil.ToFloat64(messagesSettledTotal.WithLabelValues(consumer, kind)); got != want {
 			t.Errorf("%s counted %v, want %v", kind, got, want)
 		}

@@ -45,7 +45,9 @@ func Items() Decoded { return Decoded{kind: decodedItems} }
 // Later says the message is applied by apply once every item of the batch
 // is written, in delivery order with the batch's other Later messages; its
 // outcome is apply's. After a transient write failure apply is not called
-// and the message is retried.
+// and the message is retried. The guarantee is per batch: a retried item
+// can come back after its Later message, alone, so apply judges from what
+// is stored (as a run counts its stored rows), never from the batch.
 func Later(apply func(ctx context.Context) Outcome) Decoded {
 	return Decoded{kind: decodedLater, apply: apply}
 }
@@ -58,10 +60,13 @@ func Final(o Outcome) Decoded { return Decoded{kind: decodedFinal, out: o} }
 type SinkConfig[T any] struct {
 	// Name is the sink's name in its log lines.
 	Name string
-	// Decode reads msg and appends its items to dst, returning the longer
-	// slice and Items(); or returns dst unchanged with Later or Final. A
-	// message given no decision, or items with Later or Final, is left
-	// unset (retried and logged), its items dropped. Required.
+	// Decode reads msg and appends its items to dst, which is empty,
+	// returning dst with them and Items(); or returns dst empty with Later
+	// or Final. dst is the sink's storage, capped at MaxItemsPerMessage
+	// when that is set: a longer result is the message's own allocation,
+	// terminated as too_many_items. A message given no decision, or items
+	// with Later or Final, is left unset (retried and logged), its items
+	// dropped. Required.
 	Decode func(msg Message, dst []T) ([]T, Decoded)
 	// Write stores items in one transaction, all or none. It must be
 	// idempotent per item (an item delivered again adds nothing), and must
@@ -216,31 +221,37 @@ func (s *Sink[T]) Handle(ctx context.Context, msgs []Message) []Outcome {
 			}
 		}
 		start := len(buf)
-		next, d := s.cfg.Decode(m, buf)
-		if len(next) < start {
-			// Decode cut items it did not append: keep the buffer as it was
-			// and leave this message unset, so it is retried and logged.
-			s.log.Error("decode shortened the item buffer; the message is retried", "subject", m.Subject())
-			unresolved = true
-			continue
+		// Decode appends into sink-owned storage it cannot reach behind:
+		// an empty slice at the end of the buffer, capped at the message
+		// limit, so it can neither change another message's items nor grow
+		// the buffer past the bound.
+		room := buf[start:start]
+		if s.cfg.MaxItems > 0 {
+			room = buf[start:start:min(cap(buf), start+s.cfg.MaxItemsPerMessage)]
 		}
-		appended := len(next) - start
-		// drop discards what Decode appended for this message. Past the
-		// bound, a reallocated buffer is dropped too, so the bound holds.
-		drop := func() {
-			clear(next[start:])
-			if s.cfg.MaxItems > 0 && cap(next) != cap(buf) {
-				clear(buf[start:cap(buf)])
-				next = buf
+		got, d := s.cfg.Decode(m, room)
+		appended := len(got)
+		inPlace := appended > 0 && cap(room) > 0 && &got[0] == &room[:1][0]
+		// keep adds the message's items to the buffer; drop discards them.
+		keep := func() {
+			if inPlace {
+				buf = buf[:start+appended]
+			} else {
+				buf = append(buf, got...)
 			}
-			buf = next[:start]
+		}
+		drop := func() {
+			clear(room[:cap(room)])
+			if !inPlace {
+				clear(got)
+			}
 		}
 		switch {
 		case d.kind == decodedItems && s.cfg.MaxItems > 0 && appended > s.cfg.MaxItemsPerMessage:
 			drop()
 			out[i] = Terminated("too_many_items", fmt.Errorf("%d items in one message, at most %d", appended, s.cfg.MaxItemsPerMessage))
 		case d.kind == decodedItems:
-			buf = next
+			keep()
 			spans = append(spans, span{at: i, start: start, end: len(buf)})
 		case appended > 0 || d.kind == decodedUnset:
 			// Items with a decision that does not write them, or no decision:
