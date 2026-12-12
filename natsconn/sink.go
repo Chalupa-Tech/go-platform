@@ -69,8 +69,9 @@ type SinkConfig[T any] struct {
 	// dropped. Required.
 	Decode func(msg Message, dst []T) ([]T, Decoded)
 	// Write stores items in one transaction, all or none. It must be
-	// idempotent per item (an item delivered again adds nothing), and must
-	// not modify, reorder or keep items: the sink halves them after a
+	// idempotent per item (an item delivered again adds nothing) and must
+	// not keep items after it returns. It gets a copy, so changing it (as
+	// normalising values in place) cannot misdirect the halving after a
 	// refusal. Required.
 	Write func(ctx context.Context, items []T) error
 	// Permanent reports whether a Write error is one no retry can fix, such
@@ -302,7 +303,13 @@ func (s *Sink[T]) write(ctx context.Context, buf []T, spans []span, out []Outcom
 		defer clear(items)
 	}
 	settled := make([]bool, len(spans))
-	err := s.writeSpans(ctx, items, spans, settled, out, msgs)
+	// Write gets a copy in scratch: whatever it does to its slice (the
+	// stores normalise values in place), the halving after a refusal reads
+	// the sink's own items, so a refusal lands on the message that holds
+	// the refused item.
+	scratch := make([]T, 0, len(items))
+	defer clear(scratch[:cap(scratch)])
+	err := s.writeSpans(ctx, items, scratch, spans, settled, out, msgs)
 	if err != nil {
 		for j, sp := range spans {
 			if settled[j] {
@@ -342,14 +349,15 @@ func (s *Sink[T]) ordered(buf []T, spans []span) ([]T, []span) {
 // one transaction; when the database refuses them for one message's data it
 // writes each half, down to the message it refuses. settled[j] is set once
 // span j is written or refused. An error is a transient failure.
-func (s *Sink[T]) writeSpans(ctx context.Context, items []T, spans []span, settled []bool, out []Outcome, msgs []Message) error {
+func (s *Sink[T]) writeSpans(ctx context.Context, items, scratch []T, spans []span, settled []bool, out []Outcome, msgs []Message) error {
 	if len(spans) == 0 {
 		return nil
 	}
 	first, last := spans[0].start, spans[len(spans)-1].end
 	var err error
 	if last > first {
-		err = s.cfg.Write(ctx, items[first:last:last])
+		part := append(scratch[:0], items[first:last]...)
+		err = s.cfg.Write(ctx, part[:len(part):len(part)])
 	}
 	if err == nil {
 		for j, sp := range spans {
@@ -374,8 +382,8 @@ func (s *Sink[T]) writeSpans(ctx context.Context, items []T, spans []span, settl
 		return nil
 	}
 	mid := len(spans) / 2
-	if err := s.writeSpans(ctx, items, spans[:mid], settled[:mid], out, msgs); err != nil {
+	if err := s.writeSpans(ctx, items, scratch, spans[:mid], settled[:mid], out, msgs); err != nil {
 		return err
 	}
-	return s.writeSpans(ctx, items, spans[mid:], settled[mid:], out, msgs)
+	return s.writeSpans(ctx, items, scratch, spans[mid:], settled[mid:], out, msgs)
 }

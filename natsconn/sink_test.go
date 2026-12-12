@@ -408,6 +408,21 @@ func TestSinkDecodeCannotReachOtherMessagesItems(t *testing.T) {
 	}
 }
 
+func TestSinkRefusalFindsTheRightMessageWhenWriteReorders(t *testing.T) {
+	st := newKeyStore()
+	st.refuse = "a"
+	s := newTestSink(t, st, func(c *SinkConfig[string]) {
+		c.Write = func(ctx context.Context, items []string) error {
+			slices.Reverse(items) // a Write that changes its slice
+			return st.write(ctx, items)
+		}
+	})
+	got := s.Handle(context.Background(), []Message{testMsg{"rows", "a"}, testMsg{"rows", "b"}, testMsg{"rows", "c"}})
+	if !slices.Equal(kinds(got), []OutcomeKind{OutcomeTerminated, OutcomeWritten, OutcomeWritten}) || !slices.Equal(st.keys(), []string{"b", "c"}) {
+		t.Fatalf("outcomes %v, stored %v: the refusal must land on the message holding a", got, st.keys())
+	}
+}
+
 // delivery is one delivery of a message in the generator's stream.
 type delivery struct {
 	msg testMsg
