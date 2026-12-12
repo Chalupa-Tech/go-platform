@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `natsconn`: the first open of a consumer neither pauses nor counts as a recovery, and a recovery does both.
 - `natsconn`: a message that is retried is handled after messages published after it.
+- The `bao` and span test helpers no longer read `BAO_`, `VAULT_` or `OTEL_` settings from the environment.
 
 ## [0.7.0] - 2026-12-12
 
