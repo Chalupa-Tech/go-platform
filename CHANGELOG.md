@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+### Added (market-data phase-32)
+
+- `natsconn.Outcome`: what a handler decided for a message: `Written`, `Skipped(reason, err)`, `Retry(delay, err)` or `Terminated(reason, err)`.
+  The zero `Outcome` is unset, never success: the message is retried after `DefaultRetryDelay` (5 s), logged at error level and counted as `unset`.
+- `RunnerConfig.Process` and `RunnerConfig.ProcessBatch` return outcomes, and the runner settles each message from its outcome: Ack for written and skipped, `NakWithDelay` for retry, `TermWithReason` for terminated (the server stops redelivering, removes the message from a work-queue stream as an ack would, and publishes a `MSG_TERMINATED` advisory with the reason, cut to 256 bytes).
+  A batch result shorter than the batch leaves the missing messages unset.
+  New metrics: `natsconn_messages_settled_total{consumer,outcome}` and `natsconn_settle_errors_total{consumer}`.
+- `natsconn.Sink[T]` (`NewSink(SinkConfig[T])`): a `ProcessBatch` for consumers that write a batch's items in one transaction.
+  `Decode` appends a message's items, or defers the message to after the write (`Later`), or settles it at once (`Final`); `Write` stores the items, all or none, and must be idempotent per item; a write the database refuses for one message's data (`Permanent`) is halved down to that message, which `Refused` settles (default: terminated as `rejected`); a transient failure retries every message not yet written and every `Later` message, without applying any.
+  Optional: `Order` (write order of the messages by their first item), `MaxItems` and `MaxItemsPerMessage` (the decoded items held at once; a bigger message is terminated as `too_many_items`), `OnRetry`, `RetryDelay`, `Timeout`.
+
+### Deprecated (market-data phase-32)
+
+- `RunnerConfig.Handler` and `RunnerConfig.BatchHandler`, in favour of `Process` and `ProcessBatch`: a handler that settles its own messages can leave one unsettled, and its outcomes are not counted.
+  They keep working; they go once the remaining consumers have moved.
+
 ### Fixed (platform phase-114d)
 
 - `telemetry.Transport(nil)` wraps a copy of `http.DefaultTransport` taken at its first call instead of the default itself: Go's settings and whatever the program set on the default before then (a proxy, a CA), plus a 3-minute `ResponseHeaderTimeout` (`telemetry.ResponseHeaderTimeout`).

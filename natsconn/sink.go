@@ -1,0 +1,328 @@
+package natsconn
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Message is what a Sink reads of a message. jetstream.Msg has it.
+type Message interface {
+	Subject() string
+	Data() []byte
+}
+
+type decodedKind int
+
+const (
+	decodedUnset decodedKind = iota
+	decodedItems
+	decodedLater
+	decodedFinal
+)
+
+// Decoded is what SinkConfig.Decode made of a message: items to write, a
+// message to apply after the write, or an outcome already decided.
+type Decoded struct {
+	kind  decodedKind
+	out   Outcome
+	apply func(context.Context) Outcome
+}
+
+// Items says the message's items were appended to dst; they are written
+// with the batch's other items. A message with no items is written at once.
+func Items() Decoded { return Decoded{kind: decodedItems} }
+
+// Later says the message is applied by apply once every item of the batch
+// is written, in delivery order with the batch's other Later messages; its
+// outcome is apply's. After a transient write failure apply is not called
+// and the message is retried.
+func Later(apply func(ctx context.Context) Outcome) Decoded {
+	return Decoded{kind: decodedLater, apply: apply}
+}
+
+// Final says the message is settled with o and nothing is written, such as
+// a message skipped or terminated for its data.
+func Final(o Outcome) Decoded { return Decoded{kind: decodedFinal, out: o} }
+
+// SinkConfig configures a Sink.
+type SinkConfig[T any] struct {
+	// Name is the sink's name in its log lines.
+	Name string
+	// Decode reads msg and appends its items to dst, returning the longer
+	// slice and Items(); or returns dst unchanged with Later or Final.
+	// Items appended with Later or Final are dropped. Required.
+	Decode func(msg Message, dst []T) ([]T, Decoded)
+	// Write stores items in one transaction, all or none. It must be
+	// idempotent per item: an item delivered again adds nothing. Required.
+	Write func(ctx context.Context, items []T) error
+	// Permanent reports whether a Write error is one no retry can fix, such
+	// as the database refusing a value. The sink then writes each half of
+	// the messages, down to the message refused, which Refused settles.
+	// Nil: every error is transient.
+	Permanent func(error) bool
+	// Refused is the outcome of a message whose items the database refuses
+	// alone. Nil: Terminated("rejected", err).
+	Refused func(msg Message, items []T, err error) Outcome
+	// Order, optional, writes the item messages in this order of their
+	// first item (stable): when the halves of a refused write commit in
+	// turn, earlier items still go first.
+	Order func(a, b T) bool
+	// MaxItems, optional, is the most decoded items held at once: before
+	// decoding a message the sink writes what it holds if
+	// MaxItemsPerMessage more might not fit. A message with more than
+	// MaxItemsPerMessage items is terminated as "too_many_items". Both
+	// are set, or neither.
+	MaxItems           int
+	MaxItemsPerMessage int
+	// OnRetry, optional, is told of each item message retried after a
+	// transient Write error, with its items; a message not yet decoded when
+	// the write failed has nil items, whatever it would have decoded to.
+	OnRetry func(msg Message, items []T, err error)
+	// RetryDelay is the delay of a retry after a transient Write error.
+	// Default DefaultRetryDelay.
+	RetryDelay time.Duration
+	// Timeout, optional, bounds one ProcessBatch call.
+	Timeout time.Duration
+	// Logger defaults to slog.Default().
+	Logger *slog.Logger
+}
+
+// Sink settles a batch of messages whose items are written together, in as
+// few transactions as the database allows. Its ProcessBatch is a
+// RunnerConfig.ProcessBatch.
+//
+// For a batch it decodes each message in delivery order (Decode), writes
+// the items in one transaction (Write), and, when the database refuses the
+// transaction for one message's data (Permanent), writes each half down to
+// that message, which alone is refused (Refused). After a transient error
+// every message not yet written is retried, and no Later message is
+// applied, so a message that judges others' items never judges them while
+// one is retried. Then the Later messages are applied in order.
+//
+// A Sink is used by one goroutine at a time (the runner calls ProcessBatch
+// serially).
+type Sink[T any] struct {
+	cfg SinkConfig[T]
+	log *slog.Logger
+}
+
+// NewSink checks cfg and returns its Sink.
+func NewSink[T any](cfg SinkConfig[T]) (*Sink[T], error) {
+	if cfg.Decode == nil || cfg.Write == nil {
+		return nil, errors.New("natsconn: SinkConfig needs Decode and Write")
+	}
+	if cfg.MaxItems < 0 || cfg.MaxItemsPerMessage < 0 || (cfg.MaxItems > 0) != (cfg.MaxItemsPerMessage > 0) ||
+		cfg.MaxItemsPerMessage > cfg.MaxItems {
+		return nil, fmt.Errorf("natsconn: SinkConfig MaxItems %d and MaxItemsPerMessage %d: set both, with the second at most the first",
+			cfg.MaxItems, cfg.MaxItemsPerMessage)
+	}
+	if cfg.Permanent == nil {
+		cfg.Permanent = func(error) bool { return false }
+	}
+	if cfg.Refused == nil {
+		cfg.Refused = func(_ Message, _ []T, err error) Outcome { return Terminated("rejected", err) }
+	}
+	if cfg.RetryDelay <= 0 {
+		cfg.RetryDelay = DefaultRetryDelay
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	log := cfg.Logger
+	if cfg.Name != "" {
+		log = log.With("sink", cfg.Name)
+	}
+	return &Sink[T]{cfg: cfg, log: log}, nil
+}
+
+// ProcessBatch handles msgs and returns one outcome each; see Sink.
+func (s *Sink[T]) ProcessBatch(ctx context.Context, msgs []jetstream.Msg) []Outcome {
+	if s.cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.cfg.Timeout)
+		defer cancel()
+	}
+	in := make([]Message, len(msgs))
+	for i, m := range msgs {
+		in[i] = m
+	}
+	return s.Handle(ctx, in)
+}
+
+// span is one item message: its index in the batch and where its items lie
+// in the buffer.
+type span struct {
+	at         int
+	start, end int
+}
+
+type later struct {
+	at    int
+	apply func(context.Context) Outcome
+}
+
+// Handle is ProcessBatch over Messages, without the Timeout.
+func (s *Sink[T]) Handle(ctx context.Context, msgs []Message) []Outcome {
+	out := make([]Outcome, len(msgs))
+	var buf []T
+	if s.cfg.MaxItems > 0 {
+		buf = make([]T, 0, s.cfg.MaxItems)
+	}
+	var spans []span
+	var laters []later
+	var failed error
+
+	flush := func() error {
+		err := s.write(ctx, buf, spans, out, msgs)
+		clear(buf) // drop references held by written items
+		buf, spans = buf[:0], spans[:0]
+		return err
+	}
+
+	for i, m := range msgs {
+		if s.cfg.MaxItems > 0 && len(spans) > 0 && len(buf)+s.cfg.MaxItemsPerMessage > s.cfg.MaxItems {
+			if failed = flush(); failed != nil {
+				for j := i; j < len(msgs); j++ {
+					out[j] = Retry(s.cfg.RetryDelay, failed)
+					if s.cfg.OnRetry != nil {
+						s.cfg.OnRetry(msgs[j], nil, failed)
+					}
+				}
+				break
+			}
+		}
+		start := len(buf)
+		next, d := s.cfg.Decode(m, buf)
+		if len(next) < start {
+			// Decode cut items it did not append: keep the buffer as it was
+			// and leave this message unset, so it is retried and logged.
+			s.log.Error("decode shortened the item buffer; the message is retried", "subject", m.Subject())
+			continue
+		}
+		if d.kind == decodedItems && s.cfg.MaxItems > 0 && len(next)-start > s.cfg.MaxItemsPerMessage {
+			n := len(next) - start
+			d = Final(Terminated("too_many_items", fmt.Errorf("%d items in one message, at most %d", n, s.cfg.MaxItemsPerMessage)))
+		}
+		if d.kind != decodedItems && len(next) > start {
+			clear(next[start:])
+			next = next[:start]
+		}
+		buf = next
+		switch d.kind {
+		case decodedItems:
+			spans = append(spans, span{at: i, start: start, end: len(buf)})
+		case decodedLater:
+			laters = append(laters, later{at: i, apply: d.apply})
+		case decodedFinal:
+			out[i] = d.out
+		default:
+			// Decode said nothing: out[i] stays unset, and the runner
+			// retries the message and logs it.
+			s.log.Error("decode gave a message no decision", "subject", m.Subject())
+		}
+	}
+	if failed == nil {
+		failed = flush()
+	}
+	if failed != nil {
+		s.log.Error("writing a batch failed; its unwritten messages are retried", "messages", len(msgs), "retry_in", s.cfg.RetryDelay, "error", failed)
+		for _, l := range laters {
+			out[l.at] = Retry(s.cfg.RetryDelay, failed)
+		}
+		return out
+	}
+	for _, l := range laters {
+		out[l.at] = l.apply(ctx)
+	}
+	return out
+}
+
+// write writes the items of spans, in Order if set. On a transient error the
+// spans not written are retried and told to OnRetry, and the error returned.
+func (s *Sink[T]) write(ctx context.Context, buf []T, spans []span, out []Outcome, msgs []Message) error {
+	if len(spans) == 0 {
+		return nil
+	}
+	items := buf
+	if s.cfg.Order != nil {
+		items, spans = s.ordered(buf, spans)
+		defer clear(items)
+	}
+	settled := make([]bool, len(spans))
+	err := s.writeSpans(ctx, items, spans, settled, out, msgs)
+	if err != nil {
+		for j, sp := range spans {
+			if settled[j] {
+				continue
+			}
+			out[sp.at] = Retry(s.cfg.RetryDelay, err)
+			if s.cfg.OnRetry != nil {
+				s.cfg.OnRetry(msgs[sp.at], items[sp.start:sp.end], err)
+			}
+		}
+	}
+	return err
+}
+
+// ordered copies the items of spans into a new buffer in Order of each
+// span's first item (spans with no items first) and returns it with the
+// spans that describe it.
+func (s *Sink[T]) ordered(buf []T, spans []span) ([]T, []span) {
+	sorted := append([]span(nil), spans...)
+	sort.SliceStable(sorted, func(a, b int) bool {
+		x, y := sorted[a], sorted[b]
+		if x.start == x.end || y.start == y.end {
+			return x.start == x.end && y.start != y.end
+		}
+		return s.cfg.Order(buf[x.start], buf[y.start])
+	})
+	items := make([]T, 0, len(buf))
+	for k, sp := range sorted {
+		start := len(items)
+		items = append(items, buf[sp.start:sp.end]...)
+		sorted[k] = span{at: sp.at, start: start, end: len(items)}
+	}
+	return items, sorted
+}
+
+// writeSpans writes the items of spans (which lie end to end in items) in
+// one transaction; when the database refuses them for one message's data it
+// writes each half, down to the message it refuses. settled[j] is set once
+// span j is written or refused. An error is a transient failure.
+func (s *Sink[T]) writeSpans(ctx context.Context, items []T, spans []span, settled []bool, out []Outcome, msgs []Message) error {
+	if len(spans) == 0 {
+		return nil
+	}
+	first, last := spans[0].start, spans[len(spans)-1].end
+	var err error
+	if last > first {
+		err = s.cfg.Write(ctx, items[first:last])
+	}
+	if err == nil {
+		for j, sp := range spans {
+			out[sp.at] = Written()
+			settled[j] = true
+		}
+		return nil
+	}
+	if !s.cfg.Permanent(err) {
+		return err
+	}
+	if len(spans) == 1 {
+		sp := spans[0]
+		out[sp.at] = s.cfg.Refused(msgs[sp.at], items[sp.start:sp.end], err)
+		settled[0] = true
+		return nil
+	}
+	mid := len(spans) / 2
+	if err := s.writeSpans(ctx, items, spans[:mid], settled[:mid], out, msgs); err != nil {
+		return err
+	}
+	return s.writeSpans(ctx, items, spans[mid:], settled[mid:], out, msgs)
+}

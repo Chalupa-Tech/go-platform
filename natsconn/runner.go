@@ -70,9 +70,23 @@ type RunnerConfig struct {
 	// stops has been counted as delivered by the server: with a finite
 	// MaxDeliver, one on its last attempt is not redelivered.
 	Consumer jetstream.ConsumerConfig
-	// Handler processes one message and acks, naks or terms it. ctx carries
-	// the publisher's trace context and the runner's process span. Exactly
-	// one of Handler and BatchHandler is set.
+	// Process handles one message and returns its Outcome, from which the
+	// runner acks, naks or terms it (see Outcome); the handler does not
+	// settle the message itself. ctx carries the publisher's trace context
+	// and the runner's process span. Exactly one of Process, ProcessBatch,
+	// Handler and BatchHandler is set.
+	Process func(ctx context.Context, msg jetstream.Msg) Outcome
+	// ProcessBatch, set instead of Process, handles a batch as BatchHandler
+	// does (everything said there about batches holds) and returns one
+	// Outcome per message, by index; the runner settles each. A message
+	// with no outcome (a shorter result, or the zero Outcome) is retried
+	// after DefaultRetryDelay and counted as unset. Sink builds one.
+	ProcessBatch func(ctx context.Context, msgs []jetstream.Msg) []Outcome
+
+	// Handler processes one message and acks, naks or terms it itself.
+	//
+	// Deprecated: use Process, so the runner settles and counts each
+	// message and a handler cannot leave one unsettled.
 	Handler func(ctx context.Context, msg jetstream.Msg)
 
 	// BatchHandler, set instead of Handler, receives up to BatchSize
@@ -89,8 +103,11 @@ type RunnerConfig struct {
 	// must not rely on delivery order. A batch holds one delivery per
 	// stream sequence, but a message can come again in a later batch
 	// (at-least-once), so the handler must be idempotent.
+	//
+	// Deprecated: use ProcessBatch, so the runner settles and counts each
+	// message and a handler cannot leave one unsettled.
 	BatchHandler func(ctx context.Context, msgs []jetstream.Msg)
-	// BatchSize is the most messages in one BatchHandler call. Default 500.
+	// BatchSize is the most messages in one batch. Default 500.
 	// Consumer.MaxAckPending must be 0 (the server's default), -1, or at
 	// least BatchSize: the server delivers no more unacked messages than
 	// that, so a smaller value would never fill a batch.
@@ -114,7 +131,7 @@ type RunnerConfig struct {
 	BackoffMax     time.Duration
 
 	// PullMaxMessages is the number of messages buffered in the client.
-	// Zero keeps the nats.go default, or BatchSize with a BatchHandler.
+	// Zero keeps the nats.go default, or BatchSize in batch mode.
 	PullMaxMessages int
 	// PullExpiry and PullHeartbeat set the pull request's lifetime and idle
 	// heartbeat. Two missed heartbeats end the iterator with ErrNoHeartbeat,
@@ -132,6 +149,9 @@ type RunnerConfig struct {
 	onRecreate func()
 	onHealthy  func()
 }
+
+// batched reports whether the runner hands over batches.
+func (c *RunnerConfig) batched() bool { return c.BatchHandler != nil || c.ProcessBatch != nil }
 
 func (c *RunnerConfig) name() string {
 	if c.Consumer.Durable != "" {
@@ -170,10 +190,16 @@ func (c *RunnerConfig) applyDefaults() error {
 	if c.name() == "" {
 		return errors.New("natsconn: RunnerConfig.Consumer needs Durable or Name")
 	}
-	if (c.Handler == nil) == (c.BatchHandler == nil) {
-		return errors.New("natsconn: RunnerConfig needs exactly one of Handler and BatchHandler")
+	set := 0
+	for _, isSet := range []bool{c.Process != nil, c.ProcessBatch != nil, c.Handler != nil, c.BatchHandler != nil} {
+		if isSet {
+			set++
+		}
 	}
-	if c.BatchHandler != nil {
+	if set != 1 {
+		return errors.New("natsconn: RunnerConfig needs exactly one of Process, ProcessBatch, Handler and BatchHandler")
+	}
+	if c.batched() {
 		if err := c.applyBatchDefaults(); err != nil {
 			return err
 		}
@@ -214,7 +240,7 @@ func (c *RunnerConfig) applyDefaults() error {
 	// The caller's own consumer limits, by the rule tryOpen applies to the
 	// limits the server returns on every open.
 	batchSize := 0
-	if c.BatchHandler != nil {
+	if c.batched() {
 		batchSize = c.BatchSize
 	}
 	pull, err := pullSize(c.PullMaxMessages, c.pullDerived, c.PullExpiry, batchSize, &jetstream.ConsumerInfo{Config: c.Consumer})
@@ -270,12 +296,13 @@ func (c *RunnerConfig) applyDefaults() error {
 // A failure is logged when it starts, when its class changes, and when
 // consumption recovers; not once per attempt.
 //
-// With a BatchHandler the loop above is unchanged: it hands each message to
-// a batcher instead of a handler, and the batcher hands a batch over when it
-// holds BatchSize messages or BatchLinger after its first message. A batch
-// is admitted under the same rule as a single message: none starts once ctx
-// ends or Run gives up, its messages are then left unacked for redelivery,
-// and Run returns only after an admitted batch has finished.
+// In batch mode (ProcessBatch or BatchHandler) the loop above is unchanged:
+// it hands each message to a batcher instead of a handler, and the batcher
+// hands a batch over when it holds BatchSize messages or BatchLinger after
+// its first message. A batch is admitted under the same rule as a single
+// message: none starts once ctx ends or Run gives up, its messages are then
+// left unacked for redelivery, and Run returns only after an admitted batch
+// has finished.
 func Run(ctx context.Context, js jetstream.JetStream, cfg RunnerConfig) error {
 	if err := cfg.applyDefaults(); err != nil {
 		return err
@@ -285,7 +312,7 @@ func Run(ctx context.Context, js jetstream.JetStream, cfg RunnerConfig) error {
 	}
 	r := &runner{
 		cfg:     cfg,
-		batched: cfg.BatchHandler != nil,
+		batched: cfg.batched(),
 		js:      js,
 		log:     cfg.Logger.With("stream", cfg.Stream, "consumer", cfg.name()),
 		metrics: runnerMetricsFor(cfg.name()),
@@ -296,6 +323,9 @@ func Run(ctx context.Context, js jetstream.JetStream, cfg RunnerConfig) error {
 		quietFor: max(cfg.PullExpiry, 4*cfg.PullHeartbeat),
 		tick:     min(max(cfg.MaxRecovery/10, 50*time.Millisecond), time.Second),
 	}
+	if cfg.Process != nil || cfg.ProcessBatch != nil {
+		r.settler = newSettler(cfg.name(), r.log)
+	}
 	return r.run(ctx)
 }
 
@@ -304,6 +334,7 @@ type runner struct {
 	js       jetstream.JetStream
 	log      *slog.Logger
 	metrics  runnerMetrics
+	settler  *settler // nil unless Process or ProcessBatch is set
 	quietFor time.Duration
 	tick     time.Duration
 	batched  bool
@@ -687,10 +718,14 @@ func (r *runner) healthyLocked() {
 
 func (r *runner) handle(ctx context.Context, span trace.Span, msg jetstream.Msg) {
 	defer span.End()
+	if r.cfg.Process != nil {
+		r.settler.settle(msg, r.cfg.Process(ctx, msg))
+		return
+	}
 	r.cfg.Handler(ctx, msg)
 }
 
-// batch collects messages from in and hands each batch to the BatchHandler
+// batch collects messages from in and hands each batch to the batch handler
 // with hctx, until ctx ends. Messages not yet handed over are left unacked.
 func (r *runner) batch(ctx, hctx context.Context, in <-chan jetstream.Msg) {
 	for {
@@ -750,6 +785,10 @@ func (r *runner) admitLocked(ctx context.Context) bool {
 
 func (r *runner) handleBatch(ctx context.Context, span trace.Span, msgs []jetstream.Msg) {
 	defer span.End()
+	if r.cfg.ProcessBatch != nil {
+		r.settler.settleBatch(msgs, r.cfg.ProcessBatch(ctx, msgs))
+		return
+	}
 	r.cfg.BatchHandler(ctx, msgs)
 }
 
