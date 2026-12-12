@@ -117,15 +117,14 @@ func (o Outcome) String() string {
 	return s
 }
 
-// termReason is the reason sent with a Term: the outcome's reason and error,
-// cut to maxTermReason bytes.
+// termReason is the reason sent with a Term, which the server publishes in
+// its advisory: the outcome's reason word only, cut to maxTermReason bytes.
+// The error, which can quote the message's data, stays in the handler's
+// logs.
 func (o Outcome) termReason() string {
 	s := o.reason
-	if o.err != nil {
-		if s != "" {
-			s += ": "
-		}
-		s += o.err.Error()
+	if s == "" {
+		s = "terminated"
 	}
 	if len(s) > maxTermReason {
 		s = s[:maxTermReason]

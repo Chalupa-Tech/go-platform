@@ -38,7 +38,7 @@ var (
 
 	messagesSettledTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "natsconn_messages_settled_total",
-		Help: "Messages a consume runner settled from a handler's outcome, by outcome (written, skipped, retry, terminated, unset: the handler gave none).",
+		Help: "Outcomes a consume runner settled messages from, by outcome (written, skipped, retry, terminated, unset: the handler gave none); counted when the Ack, Nak or Term is sent, which the server does not confirm, and a failed call is also counted in natsconn_settle_errors_total.",
 	}, []string{"consumer", "outcome"})
 
 	settleErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{

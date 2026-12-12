@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -203,6 +204,11 @@ func (c *RunnerConfig) applyDefaults() error {
 		if err := c.applyBatchDefaults(); err != nil {
 			return err
 		}
+	}
+	if c.Process != nil && c.Consumer.MaxDeliver > 0 {
+		// A Retry outcome promises the message comes again; a finite budget
+		// would drop it once spent. Terminated is how a message stops.
+		return fmt.Errorf("natsconn: Consumer.MaxDeliver %d: Process needs unlimited deliveries", c.Consumer.MaxDeliver)
 	}
 	if c.Consumer.AckPolicy != jetstream.AckExplicitPolicy {
 		// A message buffered in the client when Run stops is left unacked so
@@ -786,7 +792,9 @@ func (r *runner) admitLocked(ctx context.Context) bool {
 func (r *runner) handleBatch(ctx context.Context, span trace.Span, msgs []jetstream.Msg) {
 	defer span.End()
 	if r.cfg.ProcessBatch != nil {
-		r.settler.settleBatch(msgs, r.cfg.ProcessBatch(ctx, msgs))
+		// The handler gets a copy, so nothing it does to the slice can pair
+		// an outcome with another message.
+		r.settler.settleBatch(msgs, r.cfg.ProcessBatch(ctx, slices.Clone(msgs)))
 		return
 	}
 	r.cfg.BatchHandler(ctx, msgs)

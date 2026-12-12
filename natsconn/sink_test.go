@@ -290,7 +290,9 @@ func TestSinkDropsItemsAppendedWithoutItems(t *testing.T) {
 		}
 	})
 	got := s.Handle(context.Background(), []Message{testMsg{"rows", "a"}, testMsg{"half", ""}, testMsg{"none", ""}, testMsg{"rows", "b"}})
-	if !slices.Equal(kinds(got), []OutcomeKind{OutcomeWritten, OutcomeTerminated, OutcomeUnset, OutcomeWritten}) {
+	// Items with a decision that does not write them, or no decision, leave
+	// the message unset: it is retried, never settled with its items dropped.
+	if !slices.Equal(kinds(got), []OutcomeKind{OutcomeWritten, OutcomeUnset, OutcomeUnset, OutcomeWritten}) {
 		t.Fatalf("outcomes %v", got)
 	}
 	if !slices.Equal(st.keys(), []string{"a", "b"}) {
@@ -307,6 +309,9 @@ func TestNewSinkRefusesBadConfig(t *testing.T) {
 		"per message alone":  func(c *SinkConfig[string]) { c.MaxItemsPerMessage = 5 },
 		"per message larger": func(c *SinkConfig[string]) { c.MaxItems, c.MaxItemsPerMessage = 5, 6 },
 		"negative":           func(c *SinkConfig[string]) { c.MaxItems, c.MaxItemsPerMessage = -1, -1 },
+		"order and bound": func(c *SinkConfig[string]) {
+			c.MaxItems, c.MaxItemsPerMessage, c.Order = 5, 3, func(a, b string) bool { return a < b }
+		},
 	} {
 		cfg := ok
 		mutate(&cfg)
@@ -316,6 +321,65 @@ func TestNewSinkRefusesBadConfig(t *testing.T) {
 	}
 	if _, err := NewSink(ok); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSinkRefusedCannotSettleAsWritten(t *testing.T) {
+	st := newKeyStore()
+	st.refuse = "b"
+	for _, given := range []Outcome{Written(), Retry(time.Second, nil), {}} {
+		s := newTestSink(t, st, func(c *SinkConfig[string]) {
+			c.Refused = func(Message, []string, error) Outcome { return given }
+		})
+		got := s.Handle(context.Background(), []Message{testMsg{"rows", "a"}, testMsg{"rows", "b"}})
+		if got[1].Kind() != OutcomeTerminated || !errors.Is(got[1].Err(), errRefused) {
+			t.Errorf("Refused gave %v: the refused message settled as %v, want terminated", given, got[1])
+		}
+	}
+}
+
+func TestSinkHoldsLaterMessagesWhileAMessageComesAgain(t *testing.T) {
+	for name, decision := range map[string]Decoded{
+		"no decision":  {},
+		"decode retry": Final(Retry(time.Second, errDown)),
+		"decode unset": Final(Outcome{}),
+	} {
+		st := newKeyStore()
+		applied := false
+		s := newTestSink(t, st, func(c *SinkConfig[string]) {
+			c.Decode = func(msg Message, dst []string) ([]string, Decoded) {
+				switch msg.Subject() {
+				case "close":
+					return dst, Later(func(context.Context) Outcome { applied = true; return Written() })
+				case "later":
+					return dst, decision
+				}
+				return decodeTest(msg, dst)
+			}
+		})
+		got := s.Handle(context.Background(), []Message{testMsg{"rows", "a"}, testMsg{"later", ""}, testMsg{"close", "a"}})
+		if applied || got[2].Kind() != OutcomeRetry || got[0].Kind() != OutcomeWritten {
+			t.Errorf("%s: outcomes %v, applied %v: a Later message must wait while another message of its batch comes again", name, got, applied)
+		}
+	}
+}
+
+func TestSinkKeepsTheBoundWhenDecodeOverruns(t *testing.T) {
+	st := newKeyStore()
+	most := 0
+	s := newTestSink(t, st, func(c *SinkConfig[string]) {
+		c.MaxItems, c.MaxItemsPerMessage = 3, 3
+		c.Write = func(ctx context.Context, items []string) error {
+			most = max(most, len(items), cap(items))
+			return st.write(ctx, items)
+		}
+	})
+	got := s.Handle(context.Background(), []Message{testMsg{"rows", "a"}, testMsg{"rows", "b,c,d,e,f"}, testMsg{"rows", "g"}})
+	if !slices.Equal(kinds(got), []OutcomeKind{OutcomeWritten, OutcomeTerminated, OutcomeWritten}) {
+		t.Fatalf("outcomes %v", got)
+	}
+	if most > 3 || !slices.Equal(st.keys(), []string{"a", "g"}) {
+		t.Fatalf("largest write or capacity %d, stored %v", most, st.keys())
 	}
 }
 
@@ -359,7 +423,7 @@ func TestSinkGeneratorMatchesOneCleanDelivery(t *testing.T) {
 		refusedGroup := strings.SplitN(refusedKey, "-", 2)[0]
 		msgs = append(msgs, testMsg{"bad", "{"})
 
-		clean := runGenerator(t, msgs, refusedKey, refusedGroup, groupSize, nil, 1<<20)
+		clean := runGenerator(t, msgs, refusedKey, refusedGroup, groupSize, nil, 1<<20, false)
 		var twice []testMsg
 		twice = append(append(twice, msgs...), msgs...)
 		r.Shuffle(len(twice), func(i, j int) { twice[i], twice[j] = twice[j], twice[i] })
@@ -367,7 +431,7 @@ func TestSinkGeneratorMatchesOneCleanDelivery(t *testing.T) {
 		for i := 0; i < 1+r.IntN(4); i++ {
 			failAt[1+r.IntN(12)] = true
 		}
-		got := runGenerator(t, twice, refusedKey, refusedGroup, groupSize, failAt, 1+r.IntN(9))
+		got := runGenerator(t, twice, refusedKey, refusedGroup, groupSize, failAt, 1+r.IntN(9), seed%2 == 0)
 		if !slices.Equal(got, clean) {
 			t.Fatalf("seed %d: stored %v, one clean delivery stores %v", seed, got, clean)
 		}
@@ -376,7 +440,7 @@ func TestSinkGeneratorMatchesOneCleanDelivery(t *testing.T) {
 
 // runGenerator feeds msgs through a sink in batches of batch, delivering
 // every retry again at the back, and returns the keys stored.
-func runGenerator(t *testing.T, msgs []testMsg, refusedKey, refusedGroup string, groupSize map[string]int, failAt map[int]bool, batch int) []string {
+func runGenerator(t *testing.T, msgs []testMsg, refusedKey, refusedGroup string, groupSize map[string]int, failAt map[int]bool, batch int, bounded bool) []string {
 	t.Helper()
 	st := newKeyStore()
 	st.refuse = refusedKey
@@ -393,8 +457,11 @@ func runGenerator(t *testing.T, msgs []testMsg, refusedKey, refusedGroup string,
 		return n
 	}
 	s := newTestSink(t, st, func(c *SinkConfig[string]) {
-		c.Order = func(a, b string) bool { return a < b }
-		c.MaxItems, c.MaxItemsPerMessage = 6, 3
+		if bounded {
+			c.MaxItems, c.MaxItemsPerMessage = 6, 3
+		} else {
+			c.Order = func(a, b string) bool { return a < b }
+		}
 		c.Decode = func(msg Message, dst []string) ([]string, Decoded) {
 			if msg.Subject() != "close" {
 				return decodeTest(msg, dst)

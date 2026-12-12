@@ -45,8 +45,10 @@ func TestSettleEachOutcome(t *testing.T) {
 		{Skipped("version", nil), "ack"},
 		{Retry(3*time.Second, errDown), "nak 3s"},
 		{Retry(0, errDown), "nak 5s"},
-		{Terminated("decode", errors.New("bad json")), "term decode: bad json"},
-		{Terminated("rejected", errors.New(long)), "term rejected: " + long[:maxTermReason-len("rejected: ")]},
+		// The advisory carries the reason word only: the error can quote the message's data.
+		{Terminated("decode", errors.New("bad json: symbol SECRET")), "term decode"},
+		{Terminated(long, nil), "term " + long[:maxTermReason]},
+		{Terminated("", errors.New("x")), "term terminated"},
 		{Outcome{}, "nak 5s"},
 	} {
 		m := &settleMsg{}
@@ -55,7 +57,7 @@ func TestSettleEachOutcome(t *testing.T) {
 			t.Errorf("%v settled as %v, want %q", tc.o, m.calls, tc.want)
 		}
 	}
-	for kind, want := range map[string]float64{"written": 1, "skipped": 1, "retry": 2, "terminated": 2, "unset": 1} {
+	for kind, want := range map[string]float64{"written": 1, "skipped": 1, "retry": 2, "terminated": 3, "unset": 1} {
 		if got := testutil.ToFloat64(messagesSettledTotal.WithLabelValues(consumer, kind)); got != want {
 			t.Errorf("%s counted %v, want %v", kind, got, want)
 		}
@@ -190,7 +192,7 @@ func assertSettledOnce(t *testing.T, h *harness, dec *outcomeFor, advisories fun
 			t.Errorf("%s handled %d times, want 1", p, n)
 		}
 	}
-	if got := advisories(); len(got) != 1 || got[0] != "decode: bad json" {
+	if got := advisories(); len(got) != 1 || got[0] != "decode" {
 		t.Errorf("termination advisories %v", got)
 	}
 }
@@ -239,6 +241,10 @@ func TestRunnerConfigNeedsExactlyOneHandler(t *testing.T) {
 		if err := cfg.applyDefaults(); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	finite := RunnerConfig{Stream: testStream, Consumer: jetstream.ConsumerConfig{Durable: testConsumer, MaxDeliver: 3}, Process: process}
+	if err := finite.applyDefaults(); err == nil {
+		t.Error("Process with a finite MaxDeliver accepted: a Retry would be dropped once the budget is spent")
 	}
 	cfg := RunnerConfig{Stream: testStream, Consumer: jetstream.ConsumerConfig{Durable: testConsumer}, ProcessBatch: batch}
 	if err := cfg.applyDefaults(); err != nil || cfg.BatchSize != DefaultBatchSize {

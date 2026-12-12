@@ -11,6 +11,10 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+// errUnresolved is why Later messages are retried when another message of
+// their batch comes again unwritten.
+var errUnresolved = errors.New("natsconn: a message of the batch comes again unwritten, so its Later messages wait")
+
 // Message is what a Sink reads of a message. jetstream.Msg has it.
 type Message interface {
 	Subject() string
@@ -55,11 +59,14 @@ type SinkConfig[T any] struct {
 	// Name is the sink's name in its log lines.
 	Name string
 	// Decode reads msg and appends its items to dst, returning the longer
-	// slice and Items(); or returns dst unchanged with Later or Final.
-	// Items appended with Later or Final are dropped. Required.
+	// slice and Items(); or returns dst unchanged with Later or Final. A
+	// message given no decision, or items with Later or Final, is left
+	// unset (retried and logged), its items dropped. Required.
 	Decode func(msg Message, dst []T) ([]T, Decoded)
 	// Write stores items in one transaction, all or none. It must be
-	// idempotent per item: an item delivered again adds nothing. Required.
+	// idempotent per item (an item delivered again adds nothing), and must
+	// not modify, reorder or keep items: the sink halves them after a
+	// refusal. Required.
 	Write func(ctx context.Context, items []T) error
 	// Permanent reports whether a Write error is one no retry can fix, such
 	// as the database refusing a value. The sink then writes each half of
@@ -67,11 +74,14 @@ type SinkConfig[T any] struct {
 	// Nil: every error is transient.
 	Permanent func(error) bool
 	// Refused is the outcome of a message whose items the database refuses
-	// alone. Nil: Terminated("rejected", err).
+	// alone: terminated or skipped (any other outcome is taken as
+	// terminated, as no retry can store it). Callbacks get items read-only.
+	// Nil: Terminated("rejected", err).
 	Refused func(msg Message, items []T, err error) Outcome
-	// Order, optional, writes the item messages in this order of their
-	// first item (stable): when the halves of a refused write commit in
-	// turn, earlier items still go first.
+	// Order, optional, writes the batch's item messages in this order of
+	// their first item (stable): when the halves of a refused write commit
+	// in turn, earlier items still go first. It copies the items, so it
+	// cannot be combined with MaxItems.
 	Order func(a, b T) bool
 	// MaxItems, optional, is the most decoded items held at once: before
 	// decoding a message the sink writes what it holds if
@@ -103,7 +113,8 @@ type SinkConfig[T any] struct {
 // that message, which alone is refused (Refused). After a transient error
 // every message not yet written is retried, and no Later message is
 // applied, so a message that judges others' items never judges them while
-// one is retried. Then the Later messages are applied in order.
+// one is retried; the same holds when Decode left a message to come again.
+// Then the Later messages are applied in order.
 //
 // A Sink is used by one goroutine at a time (the runner calls ProcessBatch
 // serially).
@@ -121,6 +132,9 @@ func NewSink[T any](cfg SinkConfig[T]) (*Sink[T], error) {
 		cfg.MaxItemsPerMessage > cfg.MaxItems {
 		return nil, fmt.Errorf("natsconn: SinkConfig MaxItems %d and MaxItemsPerMessage %d: set both, with the second at most the first",
 			cfg.MaxItems, cfg.MaxItemsPerMessage)
+	}
+	if cfg.Order != nil && cfg.MaxItems > 0 {
+		return nil, errors.New("natsconn: SinkConfig Order orders a whole batch and copies its items, so it cannot be combined with MaxItems")
 	}
 	if cfg.Permanent == nil {
 		cfg.Permanent = func(error) bool { return false }
@@ -185,6 +199,10 @@ func (s *Sink[T]) Handle(ctx context.Context, msgs []Message) []Outcome {
 		return err
 	}
 
+	// unresolved: a message of the batch will come again without its items
+	// written (Decode left it unset or retried it), so it may hold items a
+	// Later message would judge; no Later message is applied.
+	unresolved := false
 	for i, m := range msgs {
 		if s.cfg.MaxItems > 0 && len(spans) > 0 && len(buf)+s.cfg.MaxItemsPerMessage > s.cfg.MaxItems {
 			if failed = flush(); failed != nil {
@@ -203,28 +221,40 @@ func (s *Sink[T]) Handle(ctx context.Context, msgs []Message) []Outcome {
 			// Decode cut items it did not append: keep the buffer as it was
 			// and leave this message unset, so it is retried and logged.
 			s.log.Error("decode shortened the item buffer; the message is retried", "subject", m.Subject())
+			unresolved = true
 			continue
 		}
-		if d.kind == decodedItems && s.cfg.MaxItems > 0 && len(next)-start > s.cfg.MaxItemsPerMessage {
-			n := len(next) - start
-			d = Final(Terminated("too_many_items", fmt.Errorf("%d items in one message, at most %d", n, s.cfg.MaxItemsPerMessage)))
-		}
-		if d.kind != decodedItems && len(next) > start {
+		appended := len(next) - start
+		// drop discards what Decode appended for this message. Past the
+		// bound, a reallocated buffer is dropped too, so the bound holds.
+		drop := func() {
 			clear(next[start:])
-			next = next[:start]
+			if s.cfg.MaxItems > 0 && cap(next) != cap(buf) {
+				clear(buf[start:cap(buf)])
+				next = buf
+			}
+			buf = next[:start]
 		}
-		buf = next
-		switch d.kind {
-		case decodedItems:
+		switch {
+		case d.kind == decodedItems && s.cfg.MaxItems > 0 && appended > s.cfg.MaxItemsPerMessage:
+			drop()
+			out[i] = Terminated("too_many_items", fmt.Errorf("%d items in one message, at most %d", appended, s.cfg.MaxItemsPerMessage))
+		case d.kind == decodedItems:
+			buf = next
 			spans = append(spans, span{at: i, start: start, end: len(buf)})
-		case decodedLater:
+		case appended > 0 || d.kind == decodedUnset:
+			// Items with a decision that does not write them, or no decision:
+			// the message stays unset, so it is retried and logged.
+			drop()
+			unresolved = true
+			s.log.Error("decode gave a message no decision, or items it does not write; the message is retried", "subject", m.Subject())
+		case d.kind == decodedLater:
 			laters = append(laters, later{at: i, apply: d.apply})
-		case decodedFinal:
+		default: // decodedFinal
 			out[i] = d.out
-		default:
-			// Decode said nothing: out[i] stays unset, and the runner
-			// retries the message and logs it.
-			s.log.Error("decode gave a message no decision", "subject", m.Subject())
+			if k := d.out.Kind(); k == OutcomeRetry || k == OutcomeUnset {
+				unresolved = true
+			}
 		}
 	}
 	if failed == nil {
@@ -234,6 +264,12 @@ func (s *Sink[T]) Handle(ctx context.Context, msgs []Message) []Outcome {
 		s.log.Error("writing a batch failed; its unwritten messages are retried", "messages", len(msgs), "retry_in", s.cfg.RetryDelay, "error", failed)
 		for _, l := range laters {
 			out[l.at] = Retry(s.cfg.RetryDelay, failed)
+		}
+		return out
+	}
+	if unresolved {
+		for _, l := range laters {
+			out[l.at] = Retry(s.cfg.RetryDelay, errUnresolved)
 		}
 		return out
 	}
@@ -263,7 +299,7 @@ func (s *Sink[T]) write(ctx context.Context, buf []T, spans []span, out []Outcom
 			}
 			out[sp.at] = Retry(s.cfg.RetryDelay, err)
 			if s.cfg.OnRetry != nil {
-				s.cfg.OnRetry(msgs[sp.at], items[sp.start:sp.end], err)
+				s.cfg.OnRetry(msgs[sp.at], items[sp.start:sp.end:sp.end], err)
 			}
 		}
 	}
@@ -302,7 +338,7 @@ func (s *Sink[T]) writeSpans(ctx context.Context, items []T, spans []span, settl
 	first, last := spans[0].start, spans[len(spans)-1].end
 	var err error
 	if last > first {
-		err = s.cfg.Write(ctx, items[first:last])
+		err = s.cfg.Write(ctx, items[first:last:last])
 	}
 	if err == nil {
 		for j, sp := range spans {
@@ -316,7 +352,13 @@ func (s *Sink[T]) writeSpans(ctx context.Context, items []T, spans []span, settl
 	}
 	if len(spans) == 1 {
 		sp := spans[0]
-		out[sp.at] = s.cfg.Refused(msgs[sp.at], items[sp.start:sp.end], err)
+		o := s.cfg.Refused(msgs[sp.at], items[sp.start:sp.end:sp.end], err)
+		if k := o.Kind(); k != OutcomeTerminated && k != OutcomeSkipped {
+			// Nothing of the message was stored and no retry can store it.
+			s.log.Error("Refused gave a refused message a outcome that is neither terminated nor skipped; it is terminated", "outcome", k.String())
+			o = Terminated("rejected", err)
+		}
+		out[sp.at] = o
 		settled[0] = true
 		return nil
 	}
