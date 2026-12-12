@@ -246,6 +246,8 @@ func TestTruncatedForbiddenResponseLogsInAgain(t *testing.T) {
 	}{
 		"403": {http.StatusForbidden, 2},
 		"400": {http.StatusBadRequest, 1},
+		// The read after the re-login breaks too: the caller gets the cause.
+		"403 twice": {http.StatusForbidden, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			logins := 0
@@ -259,7 +261,7 @@ func TestTruncatedForbiddenResponseLogsInAgain(t *testing.T) {
 			})
 			srv := newFakeServer(mux)
 			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path == "/v1/secret/data/app" && r.Header.Get("X-Vault-Token") == "token-1" {
+				if r.URL.Path == "/v1/secret/data/app" && (name == "403 twice" || r.Header.Get("X-Vault-Token") == "token-1") {
 					body := io.MultiReader(strings.NewReader(`{"errors":["ref`), iotest.ErrReader(io.ErrUnexpectedEOF))
 					return &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(body), Request: r}, nil
 				}
@@ -271,10 +273,10 @@ func TestTruncatedForbiddenResponseLogsInAgain(t *testing.T) {
 			}
 
 			data, err := c.ReadSecret("secret/data/app")
-			if tc.status == http.StatusForbidden && (err != nil || data["key"] != "value") {
+			if name == "403" && (err != nil || data["key"] != "value") {
 				t.Fatalf("ReadSecret = %v, %v; want the secret after a re-login", data, err)
 			}
-			if tc.status != http.StatusForbidden && !errors.Is(err, io.ErrUnexpectedEOF) {
+			if name != "403" && !errors.Is(err, io.ErrUnexpectedEOF) {
 				t.Fatalf("err = %v, want the read error", err)
 			}
 			if logins != tc.logins {
