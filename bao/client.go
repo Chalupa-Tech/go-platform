@@ -199,7 +199,11 @@ func is403(err error) bool {
 	if err == nil {
 		return false
 	}
-	// A 403 whose body is over the limit has no ResponseError.
+	// A 403 whose body is over the limit, or breaks off, has no ResponseError.
+	var unread forbiddenReadError
+	if errors.As(err, &unread) {
+		return true
+	}
 	var tooLarge responseTooLargeError
 	if errors.As(err, &tooLarge) {
 		return tooLarge.status == http.StatusForbidden

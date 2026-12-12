@@ -24,6 +24,16 @@ func (e responseTooLargeError) Error() string {
 	return fmt.Sprintf("bao: response body is over the %d byte limit (HTTP status %d)", maxResponseBytes, e.status)
 }
 
+// forbiddenReadError is a 403 whose body could not be read, a cut connection
+// for one. Like an oversized one it has no openbao.ResponseError (see is403).
+type forbiddenReadError struct{ err error }
+
+func (e forbiddenReadError) Error() string {
+	return fmt.Sprintf("bao: reading the body of an HTTP status 403 response: %v", e.err)
+}
+
+func (e forbiddenReadError) Unwrap() error { return e.err }
+
 // cappedTransport makes reading a response body past maxResponseBytes fail.
 type cappedTransport struct{ base http.RoundTripper }
 
@@ -57,5 +67,8 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 		return n, responseTooLargeError{b.status}
 	}
 	b.left -= int64(n)
+	if err != nil && err != io.EOF && b.status == http.StatusForbidden {
+		err = forbiddenReadError{err}
+	}
 	return n, err
 }

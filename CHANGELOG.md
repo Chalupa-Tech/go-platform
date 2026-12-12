@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (platform phase-115a)
+
+- A 403 whose body breaks off (a cut connection) is still treated as a 403: with Kubernetes auth the client logs in again and retries once.
+  It returned the read error and kept the expired token.
+
 ### Changed (platform phase-115a)
 
 - `bao` refuses an OpenBao response body over 8 MiB: reading past the limit fails with `bao: response body is over the 8388608 byte limit (HTTP status <n>)`.

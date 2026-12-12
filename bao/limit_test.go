@@ -1,6 +1,7 @@
 package bao
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 // documentedLimit is the CHANGELOG's "8 MiB", written out here so that a
@@ -226,6 +228,57 @@ func TestOversizedForbiddenResponseLogsInAgain(t *testing.T) {
 			}
 			if logins != len(tc.tokens) || !slices.Equal(tokens, tc.tokens) {
 				t.Fatalf("logins = %d, reads with %v; want %d logins and reads with %v", logins, tokens, len(tc.tokens), tc.tokens)
+			}
+		})
+	}
+}
+
+// The same doc for a 403 whose body breaks off before it ends: it is still a
+// 403, so the client logs in again. A broken body with another status is not.
+func TestTruncatedForbiddenResponseLogsInAgain(t *testing.T) {
+	cleanBaoEnv(t)
+	jwt := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(jwt, []byte("sa-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		status, logins int
+	}{
+		"403": {http.StatusForbidden, 2},
+		"400": {http.StatusBadRequest, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logins := 0
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v1/auth/kubernetes/login", func(w http.ResponseWriter, r *http.Request) {
+				logins++
+				_, _ = fmt.Fprintf(w, `{"auth":{"client_token":"token-%d"}}`, logins)
+			})
+			mux.HandleFunc("/v1/secret/data/app", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, secretJSON)
+			})
+			srv := newFakeServer(mux)
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/secret/data/app" && r.Header.Get("X-Vault-Token") == "token-1" {
+					body := io.MultiReader(strings.NewReader(`{"errors":["ref`), iotest.ErrReader(io.ErrUnexpectedEOF))
+					return &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(body), Request: r}, nil
+				}
+				return srv.RoundTrip(r)
+			})
+			c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: jwt, transport: rt, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			data, err := c.ReadSecret("secret/data/app")
+			if tc.status == http.StatusForbidden && (err != nil || data["key"] != "value") {
+				t.Fatalf("ReadSecret = %v, %v; want the secret after a re-login", data, err)
+			}
+			if tc.status != http.StatusForbidden && !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v, want the read error", err)
+			}
+			if logins != tc.logins {
+				t.Fatalf("logins = %d, want %d", logins, tc.logins)
 			}
 		})
 	}
