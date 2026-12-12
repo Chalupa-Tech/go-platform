@@ -129,6 +129,12 @@ func TestResponseBodyOverTheLimitIsRefused(t *testing.T) {
 			_, err := c.ReadSecret("secret/data/app")
 			return err
 		}},
+		// The library reads a 404's body again after the first error. A body
+		// that then ended cleanly would make this a missing secret.
+		"404 response": {http.StatusNotFound, `{"errors":[]}`, func(c *Client) error {
+			_, err := c.ReadSecret("secret/data/app")
+			return err
+		}},
 		// The login goes out on its own client; New only logs its failure.
 		"login": {http.StatusOK, `{"auth":{"client_token":"t"}}`, func(c *Client) error {
 			c.tokenPath = jwt
@@ -158,9 +164,14 @@ func TestResponseBodyOverTheLimitIsRefused(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // Client's doc: "When using K8s auth, it automatically re-authenticates on 403
 // errors." A 403 stays one when its body is over the limit; another status
-// over the limit is not one.
+// over the limit is not one. The library logs in again after any 403, so the
+// bytes taken from the refused body show that the limit applied to it.
 func TestOversizedForbiddenResponseLogsInAgain(t *testing.T) {
 	cleanBaoEnv(t)
 	jwt := filepath.Join(t.TempDir(), "token")
@@ -183,17 +194,22 @@ func TestOversizedForbiddenResponseLogsInAgain(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"auth":{"client_token":"token-%d"}}`, logins)
 			})
 			mux.HandleFunc("/v1/secret/data/app", func(w http.ResponseWriter, r *http.Request) {
-				token := r.Header.Get("X-Vault-Token")
-				tokens = append(tokens, token)
-				if token == "token-1" {
-					w.WriteHeader(tc.status)
-					_, _ = io.Copy(w, &sizedBody{json: `{"errors":["refused"]}`, n: documentedLimit + 1})
-					return
-				}
 				_, _ = io.WriteString(w, secretJSON)
 			})
 			srv := newFakeServer(mux)
-			c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: jwt, transport: srv, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			// The first token's read is refused with a body twice the limit.
+			refused := &sizedBody{json: `{"errors":["refused"]}`, n: 2 * documentedLimit}
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/secret/data/app" {
+					token := r.Header.Get("X-Vault-Token")
+					tokens = append(tokens, token)
+					if token == "token-1" {
+						return oneResponse{tc.status, refused}.RoundTrip(r)
+					}
+				}
+				return srv.RoundTrip(r)
+			})
+			c, err := New(Config{Address: srv.URL, KubeRole: "app-role", TokenPath: jwt, transport: rt, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -204,6 +220,9 @@ func TestOversizedForbiddenResponseLogsInAgain(t *testing.T) {
 			}
 			if tc.status != http.StatusForbidden && err == nil {
 				t.Fatal("an oversized error response was not returned")
+			}
+			if refused.read != documentedLimit+1 {
+				t.Errorf("took %d bytes of the refused body, want %d", refused.read, documentedLimit+1)
 			}
 			if logins != len(tc.tokens) || !slices.Equal(tokens, tc.tokens) {
 				t.Fatalf("logins = %d, reads with %v; want %d logins and reads with %v", logins, tokens, len(tc.tokens), tc.tokens)

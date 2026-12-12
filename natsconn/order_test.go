@@ -100,12 +100,14 @@ func TestOpenFirstOpenDoesNotPauseButRecoveryDoes(t *testing.T) {
 // redelivered message can arrive after later ones". Retry's doc: "a message to
 // deliver again after delay".
 //
-// Three messages are in the stream before the runner starts. The first is
-// retried after an hour, so it cannot come again by itself within the test, and
-// the other two are handled while its retry is pending. The delayed NAK is read
-// off the consumer's ack subject, in the server's `-NAK {"delay": ns}` form,
-// and the test then ends the hour with a plain NAK of its own.
+// Three messages are in the stream before the runner starts, so nothing waits
+// on a publisher. The first is retried after retryDelay, far longer than the
+// milliseconds the other two take to be handled. The consumer's ack wait is an
+// hour, so only the delayed NAK can bring the first back within the test. That
+// NAK is also read off the consumer's ack subject, in the server's
+// `-NAK {"delay": ns}` form.
 func TestRetriedMessageIsHandledAfterLaterOnes(t *testing.T) {
+	const retryDelay = 10 * time.Second
 	ts := startTestServer(t)
 	conn := connect(t, ts)
 	js, err := jetstream.New(conn.Conn)
@@ -122,22 +124,34 @@ func TestRetriedMessageIsHandledAfterLaterOnes(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	type delivery struct {
+		payload        string
+		seq, delivered uint64
+	}
 	var mu sync.Mutex
-	var handled []string
-	seen := func() []string {
+	var handled []delivery
+	var at []time.Time
+	seen := func() ([]delivery, []time.Time) {
 		mu.Lock()
 		defer mu.Unlock()
-		return slices.Clone(handled)
+		return slices.Clone(handled), slices.Clone(at)
 	}
-	h := newHarness(t, ts, func(c *RunnerConfig) {
+	newHarness(t, ts, func(c *RunnerConfig) {
 		c.Handler = nil
 		c.BatchSize = 1
+		c.Consumer.AckWait = time.Hour
 		c.ProcessBatch = func(_ context.Context, msgs []jetstream.Msg) []Outcome {
+			md, err := msgs[0].Metadata()
+			if err != nil {
+				t.Errorf("metadata: %v", err)
+				return []Outcome{Written()}
+			}
 			mu.Lock()
 			defer mu.Unlock()
-			handled = append(handled, string(msgs[0].Data()))
+			handled = append(handled, delivery{string(msgs[0].Data()), md.Sequence.Stream, md.NumDelivered})
+			at = append(at, time.Now())
 			if len(handled) == 1 {
-				return []Outcome{Retry(time.Hour, errDown)}
+				return []Outcome{Retry(retryDelay, errDown)}
 			}
 			return []Outcome{Written()}
 		}
@@ -152,30 +166,22 @@ func TestRetriedMessageIsHandledAfterLaterOnes(t *testing.T) {
 		Delay time.Duration `json:"delay"`
 	}
 	body, isNak := strings.CutPrefix(string(nak.Data), "-NAK ")
-	if !isNak || json.Unmarshal([]byte(body), &opts) != nil || opts.Delay != time.Hour {
-		t.Fatalf("the retried message was settled with %q, want a NAK delayed by 1h", nak.Data)
+	if !isNak || json.Unmarshal([]byte(body), &opts) != nil || opts.Delay != retryDelay {
+		t.Fatalf("the retried message was settled with %q, want a NAK delayed by %s", nak.Data, retryDelay)
 	}
 
-	// Later messages are handled and acked, the first is still pending.
-	waitUntil(t, 10*time.Second, func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		c, err := h.js.Consumer(ctx, testStream, testConsumer)
-		if err != nil {
-			return false
-		}
-		info, err := c.Info(ctx)
-		return err == nil && len(seen()) >= 3 && info.NumAckPending == 1 && info.NumPending == 0
-	}, "the two later messages acked, the first pending")
-	if got, want := seen(), []string{"first", "second", "third"}; !slices.Equal(got, want) {
-		t.Fatalf("handled %v while the retry was pending, want %v", got, want)
+	waitUntil(t, retryDelay+30*time.Second, func() bool {
+		got, _ := seen()
+		return len(got) >= 4
+	}, "the retried message delivered again")
+	got, times := seen()
+	want := []delivery{{"first", 1, 1}, {"second", 2, 1}, {"third", 3, 1}, {"first", 1, 2}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("handled (payload, sequence, delivery) %v, want %v", got, want)
 	}
-
-	if err := conn.Publish(nak.Subject, []byte("-NAK")); err != nil {
-		t.Fatal(err)
-	}
-	waitUntil(t, 10*time.Second, func() bool { return len(seen()) >= 4 }, "the retried message handled again")
-	if got, want := seen(), []string{"first", "second", "third", "first"}; !slices.Equal(got, want) {
-		t.Fatalf("handled %v, want %v", got, want)
+	// The server redelivers no earlier than the delay; a second's slack is for
+	// its clock and this one's.
+	if wait := times[3].Sub(times[0]); wait < retryDelay-time.Second {
+		t.Fatalf("delivered again after %s, want the delay of %s first", wait, retryDelay)
 	}
 }
