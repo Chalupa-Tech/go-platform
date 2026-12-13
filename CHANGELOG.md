@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (market-data phase-41b)
+
+- `streams.EventsHistoryConfig(replicas)`: the `EVENTS_HISTORY` stream for history loads whose keys no live source writes (go-event-feed's `filings-history`, source `sec_history`): subjects `events_history.>`, work-queue retention, 128 MiB, discard new, duplicates window 2 minutes, as `FINRA` and `LISTINGS`.
+- `streams.EventsHistory`, `EventsHistoryAll`, `SubjectEventsHistory`, `EventsHistorySubject(source, eventType)` (`events_history.<source>.<event_type>`) and `EventsHistoryConsumer` (`market-store-events-history`, go-market-store's batched durable).
+
 ### Fixed (platform phase-115a)
 
 - A 403 whose body breaks off (a cut connection) is still treated as a 403: with Kubernetes auth the client logs in again and retries once.

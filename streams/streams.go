@@ -183,6 +183,47 @@ func ListingsConfig(replicas int) jetstream.StreamConfig {
 	}
 }
 
+// EVENTS_HISTORY: history loads (go-event-feed's filings-history, source
+// sec_history), published by go-event-feed and stored by go-market-store's
+// batched durable. A load publishes here only when no live source writes its
+// keys (source, source_event_id), so it can be stored in batches without
+// delaying live events on EVENTS or shortening EVENTS' replay window. A load
+// that republishes a live source's keys stays on EVENTS.
+const (
+	EventsHistory           = "EVENTS_HISTORY"
+	EventsHistoryMaxBytes   = 128 * 1024 * 1024 // 128 MiB
+	EventsHistoryDuplicates = 2 * time.Minute
+	// EventsHistoryAll matches every history subject.
+	EventsHistoryAll = "events_history.>"
+
+	SubjectEventsHistory = "events_history"
+
+	// EventsHistoryConsumer is go-market-store's durable consumer on
+	// EVENTS_HISTORY.
+	EventsHistoryConsumer = "market-store-events-history"
+)
+
+// EventsHistoryConfig is the EVENTS_HISTORY stream definition, with the same
+// retention and discard rules as FinraConfig: a message leaves when the
+// consumer acknowledges it, and a full stream refuses the publisher rather
+// than dropping a stored message.
+func EventsHistoryConfig(replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:       EventsHistory,
+		Subjects:   []string{EventsHistoryAll},
+		Retention:  jetstream.WorkQueuePolicy,
+		MaxBytes:   EventsHistoryMaxBytes,
+		Discard:    jetstream.DiscardNew,
+		Duplicates: EventsHistoryDuplicates,
+		Replicas:   replicas,
+	}
+}
+
+// EventsHistorySubject is events_history.<source>.<eventType>.
+func EventsHistorySubject(source, eventType string) string {
+	return SubjectEventsHistory + "." + source + "." + eventType
+}
+
 // Wildcard matches every subject one or more tokens below subject:
 // Wildcard(SubjectQuote) is "market.quote.>".
 func Wildcard(subject string) string { return subject + ".>" }
