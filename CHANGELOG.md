@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-13
+
 ### Added (market-data phase-41b)
 
 - `streams.EventsHistoryConfig(replicas)`: the `EVENTS_HISTORY` stream for history loads whose keys no live source writes (go-event-feed's `filings-history`, source `sec_history`): subjects `events_history.>`, work-queue retention, 128 MiB, discard new, duplicates window 2 minutes, as `FINRA` and `LISTINGS`.
