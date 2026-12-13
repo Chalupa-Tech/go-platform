@@ -23,13 +23,19 @@ func socketPath(t *testing.T) string {
 	return filepath.Join(dir, "s")
 }
 
+// cleanBaoEnv removes every BAO_ and VAULT_ variable for the test, since the
+// SDK configures its client from them, and turns its retries off. A test that
+// sets one of its own does so after this.
 func cleanBaoEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"ADDR", "AGENT_ADDR", "TOKEN", "HTTP_PROXY", "PROXY_ADDR"} {
-		// Unset, not empty: an empty BAO_ variable still hides the VAULT_ one.
-		t.Setenv("BAO_"+name, "")
-		_ = os.Unsetenv("BAO_" + name)
-		t.Setenv("VAULT_"+name, "")
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "BAO_") || strings.HasPrefix(name, "VAULT_") {
+			// Setenv restores the value after the test. Unset, not empty: an
+			// empty BAO_ variable still hides the VAULT_ one.
+			t.Setenv(name, "")
+			_ = os.Unsetenv(name)
+		}
 	}
 	t.Setenv("BAO_MAX_RETRIES", "0")
 }

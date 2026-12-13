@@ -4,6 +4,7 @@
 package bao
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -79,9 +80,10 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("creating vault client: %w", err)
 	}
 
-	// Wrap the Vault HTTP client transport for OTel span propagation.
+	// Wrap the Vault HTTP client transport for OTel span propagation, and cap
+	// every response body. The login clients share this HTTP client.
 	if vaultCfg.HttpClient != nil {
-		vaultCfg.HttpClient.Transport = telemetry.Transport(vaultCfg.HttpClient.Transport)
+		vaultCfg.HttpClient.Transport = cappedTransport{telemetry.Transport(vaultCfg.HttpClient.Transport)}
 	}
 
 	raw, err := openbao.NewClient(vaultCfg)
@@ -196,6 +198,15 @@ func (c *Client) authenticate() error {
 func is403(err error) bool {
 	if err == nil {
 		return false
+	}
+	// A 403 whose body is over the limit, or breaks off, has no ResponseError.
+	var unread forbiddenReadError
+	if errors.As(err, &unread) {
+		return true
+	}
+	var tooLarge responseTooLargeError
+	if errors.As(err, &tooLarge) {
+		return tooLarge.status == http.StatusForbidden
 	}
 	if respErr, ok := err.(*openbao.ResponseError); ok {
 		return respErr.StatusCode == http.StatusForbidden

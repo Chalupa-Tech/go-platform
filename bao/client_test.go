@@ -83,6 +83,7 @@ func newTestServer(t *testing.T, secrets map[string]map[string]interface{}) *fak
 
 func newTestClient(t *testing.T, srv *fakeServer) *Client {
 	t.Helper()
+	cleanBaoEnv(t)
 	c, err := New(Config{
 		Address:   srv.URL,
 		Token:     "test-token",
@@ -263,8 +264,8 @@ func TestIs403(t *testing.T) {
 }
 
 func TestNewClientNoAuth(t *testing.T) {
-	// Unset VAULT_TOKEN for this test.
-	t.Setenv("VAULT_TOKEN", "")
+	// VAULT_TOKEN is unset among the rest.
+	cleanBaoEnv(t)
 
 	_, err := New(Config{
 		Address: "http://localhost:8200",
@@ -277,6 +278,7 @@ func TestNewClientNoAuth(t *testing.T) {
 
 // With Kubernetes auth, a 403 triggers one login and one retry.
 func TestReadSecret_ReloginOn403WithKubeAuth(t *testing.T) {
+	cleanBaoEnv(t)
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
 		t.Fatal(err)
@@ -333,6 +335,7 @@ func TestReadSecret_ReloginOn403WithKubeAuth(t *testing.T) {
 
 // A second 403 after re-login is returned, not retried again.
 func TestReadSecret_SecondForbiddenIsReturned(t *testing.T) {
+	cleanBaoEnv(t)
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
 		t.Fatal(err)
@@ -364,6 +367,7 @@ func TestReadSecret_SecondForbiddenIsReturned(t *testing.T) {
 
 // A failed first login is not fatal: the client retries on first use.
 func TestNew_KubeLoginFailureIsNotFatal(t *testing.T) {
+	cleanBaoEnv(t)
 	_, err := New(Config{Address: "http://127.0.0.1:1", KubeRole: "app-role",
 		TokenPath: filepath.Join(t.TempDir(), "missing"), Logger: slog.Default()})
 	if err != nil {
@@ -374,6 +378,7 @@ func TestNew_KubeLoginFailureIsNotFatal(t *testing.T) {
 // With Kubernetes auth, a token from the environment is never used, even
 // when the first login fails.
 func TestKubeAuthIgnoresEnvironmentToken(t *testing.T) {
+	cleanBaoEnv(t)
 	t.Setenv("VAULT_TOKEN", "ambient")
 	t.Setenv("BAO_TOKEN", "ambient")
 	var sawAmbient bool
@@ -401,6 +406,7 @@ func TestKubeAuthIgnoresEnvironmentToken(t *testing.T) {
 
 // A re-login does not send the expired token.
 func TestReloginSendsNoToken(t *testing.T) {
+	cleanBaoEnv(t)
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
 		t.Fatal(err)
@@ -434,6 +440,7 @@ func TestReloginSendsNoToken(t *testing.T) {
 // A 403 on one request (a policy denial, say) must not take
 // the working token away from other requests when the re-login fails.
 func TestFailedReloginKeepsWorkingToken(t *testing.T) {
+	cleanBaoEnv(t)
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
 		t.Fatal(err)
@@ -476,6 +483,7 @@ func TestFailedReloginKeepsWorkingToken(t *testing.T) {
 // A caller whose 403 came with a token another caller has
 // since replaced retries with the new token and does not log in again.
 func TestReauthReusesTokenRefreshedByAnotherCaller(t *testing.T) {
+	cleanBaoEnv(t)
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
 		t.Fatal(err)
@@ -511,6 +519,7 @@ func TestReauthReusesTokenRefreshedByAnotherCaller(t *testing.T) {
 // With redirects disabled, neither the first login nor a re-login follows a
 // redirect, which would resend the service-account JWT to another endpoint.
 func TestLoginHonorsDisabledRedirects(t *testing.T) {
+	cleanBaoEnv(t)
 	t.Setenv("BAO_DISABLE_REDIRECTS", "true")
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("sa-jwt"), 0o600); err != nil {
