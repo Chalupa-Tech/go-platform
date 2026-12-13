@@ -10,6 +10,13 @@ on:
     branches: [ "main" ]
     types: [ opened, edited, synchronize, reopened ]
 
+# checks: read lets the reusable's Change Scope job read earlier runs, so a job
+# that already passed on the same tree (a title edit, a release PR's version
+# heading) is skipped; without it every job runs.
+permissions:
+  contents: read
+  checks: read
+
 jobs:
   ci:
-    uses: Chalupa-Tech/chalupa-infra/.github/workflows/go-ci-reusable.yml@main
+    uses: Chalupa-Tech/chalupa-infra/.github/workflows/go-ci-reusable.yml@session-442/platform-phase-126-ci-runs-only-what-the-change-needs
