@@ -13,7 +13,9 @@ import (
 // internal/.../StreamConfig, go-schwab-feed internal/feed/publisher.go,
 // go-event-feed internal/publisher/publisher.go; FINRA and LISTINGS on
 // 2026-12-09 from go-event-feed internal/finra/message.go and
-// internal/listings/message.go). A change here changes a live stream: it is
+// internal/listings/message.go; EVENTS_HISTORY on 2026-12-13 from
+// go-market-store internal/consumer/events_history.go and chalupa-brain's
+// market-data phase 41 brief). A change here changes a live stream: it is
 // not a refactor.
 func TestStreamConfigsMatchServices(t *testing.T) {
 	cases := []struct {
@@ -63,6 +65,15 @@ func TestStreamConfigsMatchServices(t *testing.T) {
 			Duplicates: 2 * time.Minute,
 			Replicas:   3,
 		}},
+		{"EVENTS_HISTORY", EventsHistoryConfig(3), jetstream.StreamConfig{
+			Name:       "EVENTS_HISTORY",
+			Subjects:   []string{"events_history.>"},
+			Retention:  jetstream.WorkQueuePolicy,
+			MaxBytes:   128 * 1024 * 1024,
+			Discard:    jetstream.DiscardNew,
+			Duplicates: 2 * time.Minute,
+			Replicas:   3,
+		}},
 	}
 	for _, c := range cases {
 		if !reflect.DeepEqual(c.got, c.want) {
@@ -78,6 +89,8 @@ func TestSubjects(t *testing.T) {
 		{OptionsSubject("SPY"), "market.options.SPY"},
 		{MoversSubject("$SPX"), "market.movers.$SPX"},
 		{EventSubject("fred", "release"), "events.fred.release"},
+		{EventsHistorySubject("sec_history", "filing"), "events_history.sec_history.filing"},
+		{EventsHistoryConsumer, "market-store-events-history"},
 		{Wildcard(SubjectQuote), "market.quote.>"},
 		{SubjectTokenExpiring, "schwab.token.expiring"},
 		{SubjectTokenRefreshed, "schwab.token.refreshed"},
