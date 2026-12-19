@@ -1,6 +1,7 @@
 package bao
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -69,7 +70,7 @@ func TestUnixSocketAddressIsDialled(t *testing.T) {
 				t.Fatalf("New: %v", err)
 			}
 			want := "dial unix " + path
-			if err := c.authenticate(); err == nil || !strings.Contains(err.Error(), want) {
+			if err := c.authenticate(context.Background()); err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("login error = %v, want %q", err, want)
 			}
 			if _, err := c.ReadSecret("secret/data/app"); err == nil || !strings.Contains(err.Error(), want) {

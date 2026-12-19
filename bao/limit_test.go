@@ -1,6 +1,7 @@
 package bao
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -140,7 +141,7 @@ func TestResponseBodyOverTheLimitIsRefused(t *testing.T) {
 		// The login goes out on its own client; New only logs its failure.
 		"login": {http.StatusOK, `{"auth":{"client_token":"t"}}`, func(c *Client) error {
 			c.tokenPath = jwt
-			return c.authenticate()
+			return c.authenticate(context.Background())
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
