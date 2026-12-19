@@ -175,6 +175,10 @@ func dialUnixSocket(cfg *openbao.Config) error {
 // never carries a stale or ambient token, and requests running meanwhile keep
 // the current one. The shared token changes only after a successful login.
 func (c *Client) authenticate(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("k8s login: %w", err)
+	}
+
 	jwt, err := os.ReadFile(c.tokenPath)
 	if err != nil {
 		return fmt.Errorf("reading service account token: %w", err)
@@ -265,6 +269,15 @@ func (c *Client) replaceToken(ctx context.Context, op, used string) error {
 	return nil
 }
 
+// ended makes err wrap ctx's error once ctx has ended. The library can lose it:
+// a 404 whose body stalls comes back as a closed-connection error, for one.
+func ended(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("%w: %w", ctxErr, err)
+	}
+	return err
+}
+
 // ReadSecret reads a KV v2 secret and returns the data map.
 // The path is the logical KV v2 path, including "data/" (e.g., "secret/data/<app>/<name>").
 func (c *Client) ReadSecret(path string) (map[string]interface{}, error) {
@@ -274,6 +287,9 @@ func (c *Client) ReadSecret(path string) (map[string]interface{}, error) {
 // ReadSecretContext is ReadSecret ending when ctx does, with an error that
 // wraps ctx's. Each request also keeps the OpenBao library's own timeout (60 s
 // unless BAO_CLIENT_TIMEOUT says otherwise) when ctx allows longer.
+// Two things before a request do not watch ctx: reading the service-account
+// token file for a re-login, and the library's DNS SRV lookup, which runs only
+// with BAO_SRV_LOOKUP set.
 func (c *Client) ReadSecretContext(ctx context.Context, path string) (map[string]interface{}, error) {
 	var secret *openbao.Secret
 
@@ -283,16 +299,16 @@ func (c *Client) ReadSecretContext(ctx context.Context, path string) (map[string
 		return readErr
 	})
 	if err != nil {
-		return nil, fmt.Errorf("reading secret at %s: %w", path, err)
+		return nil, fmt.Errorf("reading secret at %s: %w", path, ended(ctx, err))
 	}
 	if secret == nil || secret.Data == nil {
-		return nil, fmt.Errorf("no secret found at %s", path)
+		return nil, ended(ctx, fmt.Errorf("no secret found at %s", path))
 	}
 
 	// KV v2 wraps data in a "data" key.
 	data, ok := secret.Data["data"].(map[string]interface{})
 	if !ok {
-		return nil, fmt.Errorf("unexpected secret format at %s (missing data envelope)", path)
+		return nil, ended(ctx, fmt.Errorf("unexpected secret format at %s (missing data envelope)", path))
 	}
 
 	return data, nil
@@ -317,7 +333,7 @@ func (c *Client) WriteSecretContext(ctx context.Context, path string, data map[s
 		return writeErr
 	})
 	if err != nil {
-		return fmt.Errorf("writing secret at %s: %w", path, err)
+		return fmt.Errorf("writing secret at %s: %w", path, ended(ctx, err))
 	}
 
 	c.logger.Info("wrote secret to vault", "path", path)

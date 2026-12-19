@@ -3,6 +3,7 @@ package bao
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,27 +23,43 @@ const (
 	returnWithin = 5 * time.Second
 )
 
-// stallingBao is an OpenBao that accepts one login token at a time and can
-// stop answering: a stalled request ends only with its context, as one on a
-// real connection does.
+// stallingBao is an OpenBao that issues a new token at each login, refuses
+// requests without the latest one, and can stop answering: a stalled request
+// ends only with its context, as one on a real connection does.
 type stallingBao struct {
-	stallLogin, stallSecret atomic.Bool
-	// refuse answers every secret request with 403.
-	refuse atomic.Bool
+	stallLogin atomic.Bool
+	// refuseFirst secret requests get 403 whatever their token.
+	refuseFirst atomic.Int64
+	// stallAfter, when set, stalls every secret request after that many.
+	stallAfter atomic.Int64
+	// stallSecrets stalls every secret request.
+	stallSecrets    atomic.Bool
+	logins, secrets atomic.Int64
+	// loginStalled is sent to when a login stalls, if it is set.
+	loginStalled chan struct{}
 }
 
 func (s *stallingBao) RoundTrip(r *http.Request) (*http.Response, error) {
-	login := strings.HasSuffix(r.URL.Path, "/login")
-	if (login && s.stallLogin.Load()) || (!login && s.stallSecret.Load()) {
-		<-r.Context().Done()
-		return nil, r.Context().Err()
-	}
 	status, body := http.StatusOK, secretJSON
-	switch {
-	case login:
-		body = `{"auth":{"client_token":"t"}}`
-	case s.refuse.Load():
-		status, body = http.StatusForbidden, `{"errors":["permission denied"]}`
+	if strings.HasSuffix(r.URL.Path, "/login") {
+		n := s.logins.Add(1)
+		if s.stallLogin.Load() {
+			if s.loginStalled != nil {
+				s.loginStalled <- struct{}{}
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		body = fmt.Sprintf(`{"auth":{"client_token":"t%d"}}`, n)
+	} else {
+		n := s.secrets.Add(1)
+		if after := s.stallAfter.Load(); s.stallSecrets.Load() || (after > 0 && n > after) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		if n <= s.refuseFirst.Load() || !strings.HasPrefix(r.Header.Get("X-Vault-Token"), "t") {
+			status, body = http.StatusForbidden, `{"errors":["permission denied"]}`
+		}
 	}
 	return &http.Response{
 		StatusCode: status,
@@ -118,7 +135,7 @@ var contextCalls = map[string]func(*Client) func(context.Context) error{
 func TestReadSecretContextStopsAtDeadline(t *testing.T) {
 	srv := &stallingBao{}
 	c := kubeClient(t, srv)
-	srv.stallSecret.Store(true)
+	srv.stallSecrets.Store(true)
 
 	endsAtDeadline(t, readWith(c))
 }
@@ -126,69 +143,92 @@ func TestReadSecretContextStopsAtDeadline(t *testing.T) {
 func TestWriteSecretContextStopsAtDeadline(t *testing.T) {
 	srv := &stallingBao{}
 	c := kubeClient(t, srv)
-	srv.stallSecret.Store(true)
+	srv.stallSecrets.Store(true)
 
 	endsAtDeadline(t, writeWith(c))
 }
 
+// requests fails unless srv has seen that many logins and secret requests.
+func requests(t *testing.T, srv *stallingBao, logins, secrets int64) {
+	t.Helper()
+	if l, s := srv.logins.Load(), srv.secrets.Load(); l != logins || s != secrets {
+		t.Errorf("requests: %d logins and %d secret requests, want %d and %d", l, s, logins, secrets)
+	}
+}
+
+// Each case is one call of a public method, refused and then stopped at a
+// different step of the re-login and retry.
 func TestReauthStopsAtDeadline(t *testing.T) {
 	for name, call := range contextCalls {
 		t.Run(name+"/login never answers", func(t *testing.T) {
 			srv := &stallingBao{}
 			c := kubeClient(t, srv)
-			srv.refuse.Store(true)
+			srv.refuseFirst.Store(1)
 			srv.stallLogin.Store(true)
 
 			err := endsAtDeadline(t, call(c))
 			if !strings.Contains(err.Error(), "re-auth also failed") || !strings.Contains(err.Error(), "Code: 403") {
 				t.Errorf("error = %v, want both the refusal and the failed re-login", err)
 			}
-		})
-
-		t.Run(name+"/another re-login is running", func(t *testing.T) {
-			srv := &stallingBao{}
-			c := kubeClient(t, srv)
-			srv.refuse.Store(true)
-			c.loginTurn <- struct{}{} // another caller's login, never finishing
-
-			endsAtDeadline(t, call(c))
+			requests(t, srv, 2, 1)
 		})
 
 		t.Run(name+"/retry never answers", func(t *testing.T) {
 			srv := &stallingBao{}
 			c := kubeClient(t, srv)
-			attempts := 0
+			srv.refuseFirst.Store(1)
+			srv.stallAfter.Store(1)
 
-			endsAtDeadline(t, func(ctx context.Context) error {
-				return c.withReauth(ctx, "test", func() error {
-					attempts++
-					srv.refuse.Store(attempts == 1)
-					srv.stallSecret.Store(attempts > 1)
-					return call(c)(ctx)
-				})
-			})
-			if attempts != 2 {
-				t.Errorf("attempts = %d, want the refused one and the retry", attempts)
+			endsAtDeadline(t, call(c))
+			requests(t, srv, 2, 2)
+		})
+
+		// One caller's login is under way; another, refused with the same token,
+		// gives up at its own deadline and leaves the turn with the first.
+		t.Run(name+"/another re-login is running", func(t *testing.T) {
+			srv := &stallingBao{loginStalled: make(chan struct{}, 1)}
+			c := kubeClient(t, srv)
+			srv.refuseFirst.Store(2)
+			srv.stallLogin.Store(true)
+
+			ownerCtx, cancelOwner := context.WithCancel(context.Background())
+			defer cancelOwner()
+			owner := make(chan error, 1)
+			go func() { owner <- call(c)(ownerCtx) }()
+			<-srv.loginStalled
+
+			endsAtDeadline(t, call(c))
+			requests(t, srv, 2, 2)
+			if len(c.loginTurn) != 1 {
+				t.Error("the waiter released the login turn of the caller logging in")
+			}
+
+			cancelOwner()
+			if err := <-owner; !errors.Is(err, context.Canceled) {
+				t.Errorf("owner's error = %v, want one wrapping context.Canceled", err)
+			}
+			if len(c.loginTurn) != 0 {
+				t.Error("the login turn is still held after its owner returned")
 			}
 		})
 	}
 }
 
-// A re-login cut short by its deadline must free the turn for the next caller.
+// A re-login cut short by its deadline must leave the next caller able to log in.
 func TestReauthAfterAnAbandonedLogin(t *testing.T) {
 	srv := &stallingBao{}
 	c := kubeClient(t, srv)
-	srv.refuse.Store(true)
+	srv.refuseFirst.Store(2)
 	srv.stallLogin.Store(true)
 	endsAtDeadline(t, readWith(c))
 
 	srv.stallLogin.Store(false)
 	ctx, cancel := context.WithTimeout(context.Background(), returnWithin)
 	defer cancel()
-	_, err := c.ReadSecretContext(ctx, "secret/data/app")
-	if err == nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error = %v, want the server's refusal", err)
+	if _, err := c.ReadSecretContext(ctx, "secret/data/app"); err != nil {
+		t.Fatalf("ReadSecretContext after an abandoned login: %v", err)
 	}
+	requests(t, srv, 3, 3)
 }
 
 func TestNewContextStopsAtDeadline(t *testing.T) {
@@ -206,10 +246,52 @@ func TestNewContextStopsAtDeadline(t *testing.T) {
 	if took := time.Since(start); took > returnWithin {
 		t.Fatalf("NewContext took %s under a %s deadline", took, testDeadline)
 	}
+	requests(t, srv, 1, 0)
 
-	// The client does not keep ctx: it works once the server answers.
+	// The client does not keep ctx: its first read is refused, having no token,
+	// and logs in.
 	srv.stallLogin.Store(false)
 	if _, err := c.ReadSecret("secret/data/app"); err != nil {
 		t.Fatalf("ReadSecret after NewContext's deadline: %v", err)
+	}
+	requests(t, srv, 2, 2)
+}
+
+// halfBody answers 404 with a body that stops until the request's context ends,
+// then fails as a closed connection does.
+type halfBody struct {
+	ctx  context.Context
+	read bool
+}
+
+func (b *halfBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	if !b.read {
+		b.read = true
+		return 0, b.ctx.Err()
+	}
+	return 0, errors.New("http: read on closed response body")
+}
+
+func (b *halfBody) Close() error { return nil }
+
+type stalled404 struct{}
+
+func (stalled404) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: &halfBody{ctx: r.Context()}, Request: r}, nil
+}
+
+// The library reads a 404's body twice and returns the second error, which
+// does not say that the context ended.
+func TestContextErrorSurvivesAStalled404(t *testing.T) {
+	for name, call := range contextCalls {
+		t.Run(name, func(t *testing.T) {
+			cleanBaoEnv(t)
+			c, err := New(Config{Address: "http://openbao.test", Token: "t", transport: stalled404{}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			endsAtDeadline(t, call(c))
+		})
 	}
 }
