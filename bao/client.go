@@ -1,16 +1,18 @@
 // Package bao is the OpenBao client the services share: KV v2 reads and
 // writes, authenticated by a Kubernetes service-account login or a static
 // token, with one re-login and retry when a request is refused with 403.
+// The Context forms end every request, the re-login and the retry included,
+// when their context does.
 package bao
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 
 	"github.com/Chalupa-Tech/go-platform/telemetry"
 	openbao "github.com/openbao/openbao/api/v2"
@@ -28,7 +30,7 @@ type Client struct {
 	kubeAuthPath string
 	tokenPath    string
 	config       *openbao.Config // for login clients; Clone drops settings such as DisableRedirects
-	authMu       sync.Mutex      // serializes re-logins
+	loginTurn    chan struct{}   // holds a value while a re-login runs
 }
 
 // Config holds the configuration for creating a vault client.
@@ -62,6 +64,13 @@ type Config struct {
 // For K8s auth, the initial authentication is attempted but failure is non-fatal;
 // the client will retry on the first operation that needs vault access.
 func New(cfg Config) (*Client, error) {
+	return NewContext(context.Background(), cfg)
+}
+
+// NewContext is New with the initial K8s login ending when ctx does.
+// ctx bounds that login only: the client does not keep it.
+// A login cut short is non-fatal, as any failed initial login is.
+func NewContext(ctx context.Context, cfg Config) (*Client, error) {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -108,6 +117,7 @@ func New(cfg Config) (*Client, error) {
 		kubeRole:     cfg.KubeRole,
 		kubeAuthPath: authPath,
 		tokenPath:    tokenPath,
+		loginTurn:    make(chan struct{}, 1),
 	}
 
 	if cfg.KubeRole != "" {
@@ -115,7 +125,7 @@ func New(cfg Config) (*Client, error) {
 		// With Kubernetes auth only a login's token may be used, even when
 		// the first login fails.
 		raw.ClearToken()
-		if err := c.authenticate(); err != nil {
+		if err := c.authenticate(ctx); err != nil {
 			// Non-fatal: log and continue. First vault operation will trigger re-auth.
 			logger.Warn("initial vault auth failed, will retry on first operation", "error", err)
 		} else {
@@ -164,7 +174,7 @@ func dialUnixSocket(cfg *openbao.Config) error {
 // The login goes out on a private client with no token, so it
 // never carries a stale or ambient token, and requests running meanwhile keep
 // the current one. The shared token changes only after a successful login.
-func (c *Client) authenticate() error {
+func (c *Client) authenticate(ctx context.Context) error {
 	jwt, err := os.ReadFile(c.tokenPath)
 	if err != nil {
 		return fmt.Errorf("reading service account token: %w", err)
@@ -179,7 +189,7 @@ func (c *Client) authenticate() error {
 	login.ClearToken()
 
 	path := fmt.Sprintf("auth/%s/login", c.kubeAuthPath)
-	resp, err := login.Logical().Write(path, map[string]interface{}{
+	resp, err := login.Logical().WriteWithContext(ctx, path, map[string]interface{}{
 		"role": c.kubeRole,
 		"jwt":  string(jwt),
 	})
@@ -217,37 +227,59 @@ func is403(err error) bool {
 
 // withReauth runs fn, and if it returns a 403, re-authenticates and retries once.
 // Only applies when using K8s auth (kubeRole is set).
-// Re-logins are serialized: a caller whose 403 came with a token that another
-// caller has since replaced retries with the new token instead of logging in.
-func (c *Client) withReauth(op string, fn func() error) error {
+// fn must make its request with ctx.
+func (c *Client) withReauth(ctx context.Context, op string, fn func() error) error {
 	used := c.client.Token()
 	err := fn()
 	if err == nil || c.kubeRole == "" || !is403(err) {
 		return err
 	}
 
-	c.authMu.Lock()
-	if c.client.Token() == used {
-		c.logger.Info("vault token expired, re-authenticating", "operation", op)
-		if authErr := c.authenticate(); authErr != nil {
-			c.authMu.Unlock()
-			return fmt.Errorf("%s failed (re-auth also failed: %w): %w", op, authErr, err)
-		}
-		c.logger.Info("vault re-authentication successful")
+	if authErr := c.replaceToken(ctx, op, used); authErr != nil {
+		return fmt.Errorf("%s failed (re-auth also failed: %w): %w", op, authErr, err)
 	}
-	c.authMu.Unlock()
 
 	return fn()
+}
+
+// replaceToken logs in again after a request made with the token used was
+// refused. Re-logins are serialized: a caller whose 403 came with a token that
+// another caller has since replaced keeps the new one instead of logging in.
+// Waiting for another caller's login ends when ctx does.
+func (c *Client) replaceToken(ctx context.Context, op, used string) error {
+	select {
+	case c.loginTurn <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for another re-login: %w", ctx.Err())
+	}
+	defer func() { <-c.loginTurn }()
+
+	if c.client.Token() != used {
+		return nil
+	}
+	c.logger.Info("vault token expired, re-authenticating", "operation", op)
+	if err := c.authenticate(ctx); err != nil {
+		return err
+	}
+	c.logger.Info("vault re-authentication successful")
+	return nil
 }
 
 // ReadSecret reads a KV v2 secret and returns the data map.
 // The path is the logical KV v2 path, including "data/" (e.g., "secret/data/<app>/<name>").
 func (c *Client) ReadSecret(path string) (map[string]interface{}, error) {
+	return c.ReadSecretContext(context.Background(), path)
+}
+
+// ReadSecretContext is ReadSecret ending when ctx does, with an error that
+// wraps ctx's. Each request also keeps the OpenBao library's own timeout (60 s
+// unless BAO_CLIENT_TIMEOUT says otherwise) when ctx allows longer.
+func (c *Client) ReadSecretContext(ctx context.Context, path string) (map[string]interface{}, error) {
 	var secret *openbao.Secret
 
-	err := c.withReauth("read "+path, func() error {
+	err := c.withReauth(ctx, "read "+path, func() error {
 		var readErr error
-		secret, readErr = c.client.Logical().Read(path)
+		secret, readErr = c.client.Logical().ReadWithContext(ctx, path)
 		return readErr
 	})
 	if err != nil {
@@ -269,12 +301,19 @@ func (c *Client) ReadSecret(path string) (map[string]interface{}, error) {
 // WriteSecret writes data to a KV v2 secret path.
 // The path is the logical KV v2 path, including "data/".
 func (c *Client) WriteSecret(path string, data map[string]interface{}) error {
+	return c.WriteSecretContext(context.Background(), path, data)
+}
+
+// WriteSecretContext is WriteSecret ending when ctx does, with an error that
+// wraps ctx's. A write ctx cuts short may still have been stored: the server
+// can have the request when the caller stops waiting for the answer.
+func (c *Client) WriteSecretContext(ctx context.Context, path string, data map[string]interface{}) error {
 	payload := map[string]interface{}{
 		"data": data,
 	}
 
-	err := c.withReauth("write "+path, func() error {
-		_, writeErr := c.client.Logical().Write(path, payload)
+	err := c.withReauth(ctx, "write "+path, func() error {
+		_, writeErr := c.client.Logical().WriteWithContext(ctx, path, payload)
 		return writeErr
 	})
 	if err != nil {

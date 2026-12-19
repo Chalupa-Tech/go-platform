@@ -1,6 +1,7 @@
 package bao
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -220,7 +221,7 @@ func TestReadSecret_ReauthOn403(t *testing.T) {
 	// Simulate K8s auth by setting kubeRole — but since we can't actually
 	// do K8s auth in a test, test withReauth directly.
 	var result map[string]interface{}
-	err := c.withReauth("test-read", func() error {
+	err := c.withReauth(context.Background(), "test-read", func() error {
 		secret, readErr := c.client.Logical().Read("secret/data/test")
 		if readErr != nil {
 			return readErr
@@ -500,7 +501,7 @@ func TestReauthReusesTokenRefreshedByAnotherCaller(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	calls := 0
-	err = c.withReauth("test", func() error {
+	err = c.withReauth(context.Background(), "test", func() error {
 		calls++
 		if calls == 1 {
 			c.client.SetToken("refreshed-elsewhere")
