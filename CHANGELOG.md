@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ReadSecret` and `WriteSecret` are these with `context.Background()`, and behave as before.
 - `bao.NewContext(ctx, cfg)`: `New` with the initial Kubernetes login ending when `ctx` does.
 
+Known limits of the context forms, none reached by a service's configuration on this date:
+
+- The service-account token file, TLS certificate files named by `BAO_` or `VAULT_` variables, and the library's SRV lookup (`BAO_SRV_LOOKUP`) are read without watching `ctx`.
+- With `BAO_RATE_LIMIT` set, the library sends a request at once when the limiter's wait would outlast `ctx`.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added (market-data phase-41b)
