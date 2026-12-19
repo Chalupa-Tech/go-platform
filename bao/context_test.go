@@ -137,7 +137,7 @@ func TestReadSecretContextStopsAtDeadline(t *testing.T) {
 	c := kubeClient(t, srv)
 	srv.stallSecrets.Store(true)
 
-	endsAtDeadline(t, readWith(c))
+	_ = endsAtDeadline(t, readWith(c))
 }
 
 func TestWriteSecretContextStopsAtDeadline(t *testing.T) {
@@ -145,7 +145,7 @@ func TestWriteSecretContextStopsAtDeadline(t *testing.T) {
 	c := kubeClient(t, srv)
 	srv.stallSecrets.Store(true)
 
-	endsAtDeadline(t, writeWith(c))
+	_ = endsAtDeadline(t, writeWith(c))
 }
 
 // requests fails unless srv has seen that many logins and secret requests.
@@ -179,7 +179,7 @@ func TestReauthStopsAtDeadline(t *testing.T) {
 			srv.refuseFirst.Store(1)
 			srv.stallAfter.Store(1)
 
-			endsAtDeadline(t, call(c))
+			_ = endsAtDeadline(t, call(c))
 			requests(t, srv, 2, 2)
 		})
 
@@ -197,7 +197,7 @@ func TestReauthStopsAtDeadline(t *testing.T) {
 			go func() { owner <- call(c)(ownerCtx) }()
 			<-srv.loginStalled
 
-			endsAtDeadline(t, call(c))
+			_ = endsAtDeadline(t, call(c))
 			requests(t, srv, 2, 2)
 			if len(c.loginTurn) != 1 {
 				t.Error("the waiter released the login turn of the caller logging in")
@@ -220,7 +220,7 @@ func TestReauthAfterAnAbandonedLogin(t *testing.T) {
 	c := kubeClient(t, srv)
 	srv.refuseFirst.Store(2)
 	srv.stallLogin.Store(true)
-	endsAtDeadline(t, readWith(c))
+	_ = endsAtDeadline(t, readWith(c))
 
 	srv.stallLogin.Store(false)
 	ctx, cancel := context.WithTimeout(context.Background(), returnWithin)
@@ -291,7 +291,7 @@ func TestContextErrorSurvivesAStalled404(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			endsAtDeadline(t, call(c))
+			_ = endsAtDeadline(t, call(c))
 		})
 	}
 }
