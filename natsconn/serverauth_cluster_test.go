@@ -306,15 +306,25 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 	// Changing the password by a reload is another matter: the server drops the
 	// routes of the old URLs and prints each URL, the old password included.
 	// The members meet again once all three have the new one.
+	old := memberRoutes(t, c.members[0].current(), c.names())
 	for _, m := range c.members {
 		m.write("nats-auth/cluster.conf", c.routesConf(routeSecret2, routeSecret2))
 		m.reload()
 	}
 	c.waitJoined("a new password by reload")
+	if now := memberRoutes(t, c.members[0].current(), c.names()); fmt.Sprint(now) == fmt.Sprint(old) {
+		t.Errorf("a new password by reload left n0's routes as they were: %v", old)
+	}
 	c.waitCurrent(js, "after a new password by reload")
+	leaked := 0
 	for i, m := range c.members {
+		n := len(m.log.matching(routeSecret))
+		leaked += n
 		t.Logf("n%d after a new password: %d lines hold the old one, %d the new one", i,
-			len(m.log.matching(routeSecret)), len(m.log.matching(routeSecret2)))
+			n, len(m.log.matching(routeSecret2)))
+	}
+	if leaked == 0 {
+		t.Error("no member logged the old password: the brief's warning (section 9) no longer holds at this server version")
 	}
 
 	close(stop)
@@ -382,5 +392,7 @@ func TestServerNamedAccountTakesJetStreamInACluster(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 		err = info()
 	}
-	t.Logf("without the accounts block again: %v", err)
+	if err != nil {
+		t.Errorf("without the accounts block the stream does not come back: %v", err)
+	}
 }

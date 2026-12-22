@@ -378,11 +378,16 @@ func TestServerLoginsTurnedOnByReload(t *testing.T) {
 	for _, want := range []string{
 		`authentication error - User "svc-a"`,
 		`authentication error - User "nobody"`,
-		`authentication error`,
+		`authentication error`, // a client that sends none
 	} {
-		lines := cs.log.matching("[ERR]", want)
+		var lines []string
+		for _, l := range cs.log.matching("[ERR]", want) {
+			if strings.HasSuffix(l, " - "+want) {
+				lines = append(lines, l)
+			}
+		}
 		if len(lines) == 0 {
-			t.Errorf("no log line with %q", want)
+			t.Errorf("no log line ends in %q", want)
 			continue
 		}
 		t.Logf("refusal line: %s", lines[0])

@@ -236,17 +236,40 @@ func TestConnectRefusedAtStartKeepsTrying(t *testing.T) {
 	cs.start()
 	t.Setenv(CredentialsDirEnv, newSecretDir(t, "svc-a", "s3cret-one").path)
 	c, logs := connectTo(t, cs)
-	waitUntil(t, 5*time.Second, func() bool { return len(cs.log.matching("authentication error")) >= 5 }, "repeated refusals")
-	if c.Connected() {
-		t.Fatal("Connected() = true for a refused login")
-	}
-	if n := strings.Count(logs.String(), "nats refused the login"); n != 1 {
-		t.Errorf("%d lines say the login was refused, want 1:\n%s", n, logs)
-	}
+	refusedOnce(t, cs, c, logs)
 
 	cs.write("nats-auth/auth.conf", users(nil, [2]string{"svc-a", "s3cret-one"}))
 	cs.reload()
 	waitUntil(t, 5*time.Second, c.Connected, "a connection once the server knows the login")
+	noPassword(t, "the log", logs.String())
+}
+
+func refusedOnce(t *testing.T, cs *confServer, c *Conn, logs *logBuffer) {
+	t.Helper()
+	line := "nats refused the login"
+	waitUntil(t, 10*time.Second, func() bool { return strings.Contains(logs.String(), line) }, "a line that says so")
+	seen := len(cs.log.matching("authentication error"))
+	waitUntil(t, 5*time.Second, func() bool { return len(cs.log.matching("authentication error")) >= seen+10 }, "repeated refusals")
+	if c.Connected() {
+		t.Fatal("Connected() = true for a refused login")
+	}
+	if n := strings.Count(logs.String(), line); n != 1 {
+		t.Errorf("%d lines say the login was refused, want 1:\n%s", n, logs)
+	}
+}
+
+// The same when the server was down at start and refuses the login once it is
+// up, which nats.go reports to no handler.
+func TestConnectRefusedOnceServerIsUp(t *testing.T) {
+	cs := newConfServer(t)
+	cs.write("nats-auth/auth.conf", users(nil, [2]string{"other", "s3cret-other"}))
+	t.Setenv(CredentialsDirEnv, newSecretDir(t, "svc-a", "s3cret-one").path)
+	c, logs := connectTo(t, cs)
+	if strings.Contains(logs.String(), "nats refused the login") {
+		t.Fatalf("a server that is down refused a login:\n%s", logs)
+	}
+	cs.start()
+	refusedOnce(t, cs, c, logs)
 	noPassword(t, "the log", logs.String())
 }
 

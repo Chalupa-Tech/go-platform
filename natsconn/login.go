@@ -53,12 +53,19 @@ func loginFromEnv(logger *slog.Logger) (*login, error) {
 }
 
 // readLogin reads both files. Its errors name a file and never quote one.
+// A mounted Secret changes both at once, but not between two reads: the
+// username is read again last, so a password never goes with another's name.
 func readLogin(dir string) (username, password string, err error) {
 	if username, err = readValue(filepath.Join(dir, "username")); err != nil {
 		return "", "", err
 	}
 	if password, err = readValue(filepath.Join(dir, "password")); err != nil {
 		return "", "", err
+	}
+	if again, err := readValue(filepath.Join(dir, "username")); err != nil {
+		return "", "", err
+	} else if again != username {
+		return "", "", errors.New("the username changed while the login was read")
 	}
 	// The username becomes one word of a subject.
 	if strings.ContainsAny(username, ".*> \t\r\n") {

@@ -111,15 +111,6 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 			update(nc)
 			logger.Error("nats connection closed", "error", nc.LastError())
 		}),
-		// nats.go reports a refusal through the error handler below, except
-		// while the first connect has not succeeded yet: then this is called,
-		// once for the refusal and again for each dial that fails, and the dials
-		// are left out.
-		nats.ReconnectErrHandler(func(_ *nats.Conn, err error) {
-			if errors.Is(err, nats.ErrAuthorization) {
-				logger.Warn("nats refused the login, retrying in the background", "error", err)
-			}
-		}),
 		nats.ErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
 			m.asyncErrors.Inc()
 			subject := ""
@@ -159,6 +150,28 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	}
 	if !nc.IsConnected() {
 		logger.Warn("nats not connected yet, retrying in the background")
+		go logFirstRefusal(nc, logger)
 	}
 	return &Conn{Conn: nc}, nil
+}
+
+// refusalPoll is how often logFirstRefusal looks; nats.go keeps the refusal as
+// the last error until its next attempt, ReconnectWait later.
+const refusalPoll = ReconnectWait / 8
+
+// logFirstRefusal says once that the server refuses the login of a connection
+// that has never been up. nats.go tells no handler about it: the error handler
+// is called for a refusal only after the first connect has succeeded.
+func logFirstRefusal(nc *nats.Conn, logger *slog.Logger) {
+	tick := time.NewTicker(refusalPoll)
+	defer tick.Stop()
+	for range tick.C {
+		if nc.IsConnected() || nc.IsClosed() {
+			return
+		}
+		if err := nc.LastError(); errors.Is(err, nats.ErrAuthorization) {
+			logger.Warn("nats refused the login, retrying in the background", "error", err)
+			return
+		}
+	}
 }
