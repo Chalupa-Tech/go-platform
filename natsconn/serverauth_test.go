@@ -276,22 +276,22 @@ func newJS(t *testing.T, nc *nats.Conn) jetstream.JetStream {
 	return js
 }
 
+// addStream creates the stream S, asking again while a new cluster has no
+// leader: a request sent then is never answered.
 func addStream(t *testing.T, js jetstream.JetStream, replicas int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	for {
-		_, err := js.CreateStream(ctx, jetstream.StreamConfig{
+	var err error
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err = js.CreateStream(ctx, jetstream.StreamConfig{
 			Name: "S", Subjects: []string{"s.>"}, Replicas: replicas, Storage: jetstream.FileStorage,
 		})
+		cancel()
 		if err == nil {
 			return
 		}
-		if ctx.Err() != nil {
-			t.Fatalf("create stream: %v", err)
-		}
-		time.Sleep(200 * time.Millisecond)
 	}
+	t.Fatalf("create stream: %v", err)
 }
 
 // received collects the messages a durable delivers.

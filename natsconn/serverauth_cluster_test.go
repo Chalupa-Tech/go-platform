@@ -87,6 +87,15 @@ func startCluster(t *testing.T) *testCluster {
 	for _, m := range c.members {
 		m.start()
 	}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		for i, m := range c.members {
+			lines := m.log.matching()
+			t.Logf("last lines of n%d:\n%s", i, strings.Join(lines[max(0, len(lines)-25):], "\n"))
+		}
+	})
 	c.waitJoined("the first start")
 	return c
 }
