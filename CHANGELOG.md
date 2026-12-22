@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
+### Added (data-boundaries phase-3a)
+
+- `natsconn.Connect` sends a login when `NATS_CREDENTIALS_DIR` names a directory with the files `username` and `password` (a mounted Secret).
+  Set but empty, missing or unreadable is an error at start, and so is a login or reply prefix given by the URL or an option as well.
+  Unset, it connects without a login as before and logs one warning.
+- The files are read again at each reconnect, so a new password needs no restart.
+  Files that can no longer be read, or that name another user, are logged and the last login read is sent.
+- With a login from the directory, replies arrive under `_INBOX_<username>` in place of `_INBOX`.
+- The `natsconn_login` gauge: 1 if the named connection sends a login, 0 if not.
+
+### Changed (data-boundaries phase-3a)
+
+- A connection keeps trying after the server refuses it; nats.go closed it after the same refusal twice.
+  A refusal of the first connect is logged once.
+- The log line for a connection that is not up at start reads `nats not connected yet, retrying in the background`.
+- Tests run against nats-server 2.12.15, the version the cluster runs, and hold the login behaviour it is relied on for.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added (platform phase-102e)
