@@ -277,13 +277,18 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 			}
 		}
 	}
-	for { // what was already on its way
-		if _, err := sub.NextMsg(200 * time.Millisecond); err != nil {
+	// Told apart from what was already on its way by its text.
+	marker := "after the login is required"
+	publish(t, js, marker)
+	for {
+		m, err := sub.NextMsg(2 * time.Second)
+		if err != nil {
 			break
 		}
-	}
-	if m, err := sub.NextMsg(2 * time.Second); err == nil {
-		t.Errorf("the stranger still reads: %q", m.Data)
+		if string(m.Data) == marker {
+			t.Error("the stranger still reads")
+			break
+		}
 	}
 	refusals := c.members[0].log.matching("[ERR]", "authentication error")
 	if len(refusals) == 0 {

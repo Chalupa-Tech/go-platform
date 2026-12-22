@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -88,13 +89,16 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	owner := newGaugeOwner(name)
 	update := func(nc *nats.Conn) { owner.update(nc, m) }
 
+	refusal := &firstRefusal{logger: logger}
 	all := []nats.Option{
 		nats.Name(name),
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(ReconnectWait),
 		nats.RetryOnFailedConnect(true),
 		nats.IgnoreAuthErrorAbort(),
+		nats.ReconnectErrHandler(func(_ *nats.Conn, err error) { refusal.seen(err) }),
 		nats.ConnectHandler(func(nc *nats.Conn) {
+			refusal.done.Store(true)
 			update(nc)
 			logger.Info("nats connected", "server", serverAddress(nc.ConnectedUrl()))
 		}),
@@ -150,30 +154,41 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	}
 	if !nc.IsConnected() {
 		logger.Warn("nats not connected yet, retrying in the background")
-		go logFirstRefusal(nc, logger)
+		go refusal.poll(nc)
 	}
 	return &Conn{Conn: nc}, nil
 }
 
-// refusalPoll is how often logFirstRefusal looks; nats.go keeps the refusal as
-// the last error until its next attempt, ReconnectWait later.
+// refusalPoll is how often firstRefusal looks; nats.go keeps a refusal as the
+// last error until its next attempt, ReconnectWait later.
 const refusalPoll = ReconnectWait / 8
 
-// logFirstRefusal says once that the server refuses the login of a connection
-// that has never been up. nats.go tells no handler about it: the error handler
-// is called for a refusal only after the first connect has succeeded. With
-// several servers in the URL, a dial that fails right after a refusal can hide
-// it from this; the server's own log and natsconn_connected still show it.
-func logFirstRefusal(nc *nats.Conn, logger *slog.Logger) {
+// firstRefusal says once that the server refuses the login of a connection that
+// has never been up. nats.go reports that to no single place: the reconnect
+// error handler hears of a refusal of the very first attempt, and nothing hears
+// of one when the server was down at first, which poll looks for. The error
+// handler is called for a refusal only once a connect has succeeded. With
+// several servers in the URL, a dial that fails right after a refusal can still
+// hide it; the server's own log and natsconn_connected show it.
+type firstRefusal struct {
+	logger *slog.Logger
+	done   atomic.Bool // said, or no longer a first connect
+}
+
+func (f *firstRefusal) seen(err error) {
+	if errors.Is(err, nats.ErrAuthorization) && f.done.CompareAndSwap(false, true) {
+		// Not err: a caller's own handler may have put detail in it.
+		f.logger.Warn("nats refused the login, retrying in the background")
+	}
+}
+
+func (f *firstRefusal) poll(nc *nats.Conn) {
 	tick := time.NewTicker(refusalPoll)
 	defer tick.Stop()
 	for range tick.C {
-		if nc.IsConnected() || nc.IsClosed() {
+		if f.done.Load() || nc.IsConnected() || nc.IsClosed() {
 			return
 		}
-		if err := nc.LastError(); errors.Is(err, nats.ErrAuthorization) {
-			logger.Warn("nats refused the login, retrying in the background", "error", err)
-			return
-		}
+		f.seen(nc.LastError())
 	}
 }

@@ -321,6 +321,39 @@ func TestConnectRefusedOnceServerIsUp(t *testing.T) {
 	noPassword(t, "the log", logs.String())
 }
 
+// One refusal is enough: here the login works from the second attempt on.
+func TestConnectRefusedOnlyOnce(t *testing.T) {
+	cs := newConfServer(t)
+	cs.write("nats-auth/auth.conf", users(nil, [2]string{"svc-a", "s3cret-two"}))
+	cs.start()
+	dir := newSecretDir(t, "svc-a", "s3cret-one")
+	t.Setenv(CredentialsDirEnv, dir.path)
+	c, logs := connectTo(t, cs)
+	dir.set("svc-a", "s3cret-two")
+	waitUntil(t, 10*time.Second, c.Connected, "the new password to be accepted")
+	if n := len(cs.log.matching("authentication error")); n != 1 {
+		t.Skipf("the server refused %d attempts, so this run does not show one", n)
+	}
+	if n := strings.Count(logs.String(), "nats refused the login"); n != 1 {
+		t.Errorf("%d lines say the login was refused, want 1:\n%s", n, logs)
+	}
+}
+
+// A server that was only down has refused nothing.
+func TestConnectLateServerIsNotARefusal(t *testing.T) {
+	cs := newConfServer(t)
+	cs.write("nats-auth/auth.conf", users(nil, [2]string{"svc-a", "s3cret-one"}))
+	t.Setenv(CredentialsDirEnv, newSecretDir(t, "svc-a", "s3cret-one").path)
+	c, logs := connectTo(t, cs)
+	time.Sleep(2 * refusalPoll)
+	cs.start()
+	waitUntil(t, 10*time.Second, c.Connected, "the connect")
+	time.Sleep(2 * refusalPoll)
+	if strings.Contains(logs.String(), "nats refused the login") {
+		t.Errorf("no login was refused, but the log says so:\n%s", logs)
+	}
+}
+
 // Files that vanish, or name another user, do not take down a login that works.
 func TestConnectKeepsLastGoodLogin(t *testing.T) {
 	cs := newConfServer(t)
