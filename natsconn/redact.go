@@ -27,16 +27,20 @@ func serverAddress(raw string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-// checkURLs is a nats.Option that rejects a server list nats.go could not use
-// without exposing a credential. Connect applies it last, so it sees the list
-// the caller's options leave.
-func checkURLs(o *nats.Options) error {
-	servers := o.Servers
-	if o.Url != "" {
-		servers = append([]string{o.Url}, servers...)
+// serverList is every server o names, in the order nats.go tries them.
+func serverList(o *nats.Options) []string {
+	if o.Url == "" {
+		return o.Servers
 	}
+	return append([]string{o.Url}, o.Servers...)
+}
+
+// checkURLs is a nats.Option that rejects a server list nats.go could not use
+// without exposing a credential. Connect applies it after the caller's
+// options, so it sees the list they leave.
+func checkURLs(o *nats.Options) error {
 	userBefore := true
-	for i, s := range servers {
+	for i, s := range serverList(o) {
 		hasScheme := strings.Contains(s, "://")
 		if !hasScheme {
 			s = "nats://" + s

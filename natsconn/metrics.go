@@ -16,6 +16,11 @@ var (
 		Help: "1 while the named NATS connection is up, 0 otherwise.",
 	}, []string{"conn"})
 
+	loginGauge = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "natsconn_login",
+		Help: "1 if the named NATS connection sends a login, 0 if it connects without one.",
+	}, []string{"conn"})
+
 	disconnectsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "natsconn_disconnects_total",
 		Help: "Times the named NATS connection was lost.",

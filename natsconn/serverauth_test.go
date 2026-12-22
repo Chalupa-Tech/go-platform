@@ -70,6 +70,7 @@ type confServer struct {
 	t    *testing.T
 	root string
 	log  *serverLog
+	port int // listen for clients here too, which a server must do before it starts its routes
 
 	mu  sync.Mutex
 	srv *server.Server
@@ -107,7 +108,10 @@ func (cs *confServer) options() (*server.Options, error) {
 	if err != nil {
 		return nil, err
 	}
-	opts.NoSigs, opts.NoLog, opts.DontListen = true, true, true
+	opts.NoSigs, opts.NoLog, opts.DontListen = true, true, cs.port == 0
+	if cs.port != 0 {
+		opts.Host, opts.Port = "127.0.0.1", cs.port
+	}
 	return opts, nil
 }
 
@@ -124,7 +128,7 @@ func (cs *confServer) start() {
 	srv.SetLogger(cs.log, true, false)
 	go srv.Start()
 	if !srv.ReadyForConnections(10 * time.Second) {
-		cs.t.Fatal("server not ready")
+		cs.t.Fatalf("server not ready:\n%s", strings.Join(cs.log.matching(), "\n"))
 	}
 	cs.mu.Lock()
 	cs.srv = srv
@@ -148,12 +152,22 @@ func (cs *confServer) stop() {
 	}
 }
 
+// tryReload applies the config files, once the server is quiet. A reload writes
+// each account's service imports with the values they had, without the lock a
+// JetStream API request reads them under; that is harmless to the server and a
+// failure to the race detector. Reading the client list takes each client's
+// lock after its last request, which puts the two in order.
 func (cs *confServer) tryReload() error {
 	opts, err := cs.options()
 	if err != nil {
 		return err
 	}
-	return cs.current().ReloadOptions(opts)
+	srv := cs.current()
+	time.Sleep(100 * time.Millisecond)
+	if _, err := srv.Connz(nil); err != nil {
+		return err
+	}
+	return srv.ReloadOptions(opts)
 }
 
 func (cs *confServer) reload() {

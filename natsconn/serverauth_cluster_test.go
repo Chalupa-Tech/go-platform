@@ -37,7 +37,7 @@ func freePorts(t *testing.T, n int) []int {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer l.Close()
+		defer func() { _ = l.Close() }()
 		ports[i] = l.Addr().(*net.TCPAddr).Port
 	}
 	return ports
@@ -75,9 +75,11 @@ func clusterBlock(name string, port int) string {
 
 func startCluster(t *testing.T) *testCluster {
 	t.Helper()
-	c := &testCluster{t: t, ports: freePorts(t, 3)}
+	ports := freePorts(t, 6)
+	c := &testCluster{t: t, ports: ports[:3]}
 	for i, port := range c.ports {
 		m := newConfServer(t)
+		m.port = ports[3+i]
 		m.write("nats-config/nats.conf", m.mainConf(clusterBlock("n"+strconv.Itoa(i), port)))
 		m.write("nats-auth/cluster.conf", c.routesConf("", ""))
 		c.members = append(c.members, m)
@@ -156,7 +158,9 @@ func (c *testCluster) stranger(name, secret string) *confServer {
 	if secret != "" {
 		login = routeLogin + ":" + secret + "@"
 	}
-	s.write("nats-config/nats.conf", clusterBlock(name, freePorts(c.t, 1)[0]))
+	ports := freePorts(c.t, 2)
+	s.port = ports[1]
+	s.write("nats-config/nats.conf", clusterBlock(name, ports[0]))
 	s.write("nats-auth/cluster.conf", fmt.Sprintf("routes = [ \"nats://%s127.0.0.1:%d\" ]\n", login, c.ports[0]))
 	s.start()
 	return s

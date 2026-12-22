@@ -22,6 +22,7 @@
 package natsconn
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -55,6 +56,19 @@ func (c *Conn) Connected() bool {
 // and keep the natsconn_connected gauge and natsconn_disconnects_total counter
 // current. opts are applied after the defaults and override them.
 //
+// The login comes from the directory that NATS_CREDENTIALS_DIR names, which holds
+// the files username and password:
+//   - unset, the connection sends no login and logs one warning;
+//   - set but missing, empty or unreadable, Connect returns an error, as it does
+//     when the URL or an option gives a login or a reply prefix too;
+//   - the files are read again at each reconnect, so a new password needs no
+//     restart; a new username does;
+//   - replies arrive under _INBOX_<username> in place of _INBOX, so a login can
+//     be kept from reading another's.
+//
+// The connection also keeps trying after the server refuses it, which nats.go
+// by default does not.
+//
 // The URL may hold a token or a password: logs show only the server's scheme
 // and host, and a returned error never quotes the URL.
 func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn, error) {
@@ -66,6 +80,10 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	}
 	logger = logger.With("nats_conn", name)
 	m := connMetricsFor(name)
+	creds, err := loginFromEnv(logger)
+	if err != nil {
+		return nil, fmt.Errorf("natsconn: connecting %s: %w", name, err)
+	}
 
 	owner := newGaugeOwner(name)
 	update := func(nc *nats.Conn) { owner.update(nc, m) }
@@ -75,6 +93,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(ReconnectWait),
 		nats.RetryOnFailedConnect(true),
+		nats.IgnoreAuthErrorAbort(),
 		nats.ConnectHandler(func(nc *nats.Conn) {
 			update(nc)
 			logger.Info("nats connected", "server", serverAddress(nc.ConnectedUrl()))
@@ -92,6 +111,15 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 			update(nc)
 			logger.Error("nats connection closed", "error", nc.LastError())
 		}),
+		// nats.go reports a refusal through the error handler below, except
+		// while the first connect has not succeeded yet: then this is called,
+		// once for the refusal and again for each dial that fails, and the dials
+		// are left out.
+		nats.ReconnectErrHandler(func(_ *nats.Conn, err error) {
+			if errors.Is(err, nats.ErrAuthorization) {
+				logger.Warn("nats refused the login, retrying in the background", "error", err)
+			}
+		}),
 		nats.ErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
 			m.asyncErrors.Inc()
 			subject := ""
@@ -103,6 +131,11 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	}
 	all = append(all, opts...)
 	all = append(all, checkURLs)
+	if creds != nil {
+		all = append(all, creds.apply)
+	}
+	sendsLogin := false
+	all = append(all, func(o *nats.Options) error { sendsLogin = hasLogin(o); return nil })
 
 	nc, err := nats.Connect(url, all...)
 	if err != nil {
@@ -114,8 +147,18 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	// point were dropped, and claim samples the current state.
 	// The connect handler logs a successful connect, at start or later.
 	owner.claim(nc, m)
+	switch {
+	case creds != nil:
+		loginGauge.WithLabelValues(name).Set(1)
+		logger.Info("nats login read", "username", creds.username)
+	case sendsLogin:
+		loginGauge.WithLabelValues(name).Set(1)
+	default:
+		loginGauge.WithLabelValues(name).Set(0)
+		logger.Warn("nats connection sends no login: " + CredentialsDirEnv + " is not set")
+	}
 	if !nc.IsConnected() {
-		logger.Warn("nats not reachable yet, retrying in the background")
+		logger.Warn("nats not connected yet, retrying in the background")
 	}
 	return &Conn{Conn: nc}, nil
 }
