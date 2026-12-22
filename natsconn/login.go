@@ -106,6 +106,26 @@ func (l *login) userInfo() (string, string) {
 	return l.username, l.password
 }
 
+// hideIn takes the login's own reply prefix out of text for the log: it carries
+// the username, which with a Secret's keys swapped is the password. l may be nil.
+func (l *login) hideIn(text string) string {
+	if l == nil {
+		return text
+	}
+	return strings.ReplaceAll(text, inboxPrefix+l.username, inboxPrefix+"<login>")
+}
+
+// hide is hideIn for an error, which may be nil.
+func (l *login) hide(err error) error {
+	if l == nil || err == nil {
+		return err
+	}
+	if text := l.hideIn(err.Error()); text != err.Error() {
+		return errors.New(text)
+	}
+	return err
+}
+
 // apply is a nats.Option. Connect applies it after the caller's options, so it
 // sees every other login: nats.go would send one from the URL and leave this
 // one out without a word.

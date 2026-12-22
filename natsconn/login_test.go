@@ -233,6 +233,9 @@ func TestReadLoginRefusesASecretThatChangesMeanwhile(t *testing.T) {
 // Neither file may reach the log, at start or when they change.
 func TestConnectLogsNothingFromSwappedFiles(t *testing.T) {
 	cs := newConfServer(t)
+	cs.write("nats-auth/auth.conf", users(map[string]string{
+		"s3cret-one": `, permissions: { subscribe: { deny: "_INBOX_s3cret-one.no" } }`,
+	}, [2]string{"s3cret-one", "svc-a"}))
 	cs.start()
 	dir := newSecretDir(t, "s3cret-one", "svc-a")
 	t.Setenv(CredentialsDirEnv, dir.path)
@@ -241,6 +244,12 @@ func TestConnectLogsNothingFromSwappedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The name is part of the reply subjects, which async errors quote.
+	if _, err := c.SubscribeSync("_INBOX_s3cret-one.no"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, func() bool { return strings.Contains(logs.String(), "_INBOX_<login>.no") }, "the refused subscription in the log")
+
 	dir.set("s3cret-two", "svc-a")
 	if err := cs.current().DisconnectClientByID(id); err != nil {
 		t.Fatal(err)
@@ -266,14 +275,14 @@ func TestConnectPasswordChangedWhileConnected(t *testing.T) {
 	cs.reload()
 	refused := func() int { return len(cs.log.matching("authentication error", `"svc-a"`)) }
 	waitUntil(t, 5*time.Second, func() bool { return !c.Connected() && refused() >= 5 }, "the old password to be refused again and again")
+	// The first line may be the eviction itself; the others are refused attempts.
+	said := func() int { return strings.Count(strings.ToLower(logs.String()), "authorization violation") }
+	waitUntil(t, 5*time.Second, func() bool { return said() >= 3 }, "the refused attempts in the log")
 
 	dir.set("svc-a", "s3cret-two")
 	waitUntil(t, 5*time.Second, c.Connected, "a connection with the new password")
 	publish(t, js, "m")
 	waitUntil(t, 5*time.Second, func() bool { return got.has("m") }, "the same consumer to deliver")
-	if !strings.Contains(strings.ToLower(logs.String()), "authorization violation") {
-		t.Errorf("the refusals are not in the log:\n%s", logs)
-	}
 	noPassword(t, "the log", logs.String())
 }
 
@@ -332,7 +341,8 @@ func TestConnectRefusedOnlyOnce(t *testing.T) {
 	dir.set("svc-a", "s3cret-two")
 	waitUntil(t, 10*time.Second, c.Connected, "the new password to be accepted")
 	if n := len(cs.log.matching("authentication error")); n != 1 {
-		t.Skipf("the server refused %d attempts, so this run does not show one", n)
+		// The second attempt follows at once and may beat the new file.
+		t.Logf("the server refused %d attempts", n)
 	}
 	if n := strings.Count(logs.String(), "nats refused the login"); n != 1 {
 		t.Errorf("%d lines say the login was refused, want 1:\n%s", n, logs)

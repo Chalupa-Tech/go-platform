@@ -105,7 +105,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 		nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
 			update(nc)
 			m.disconnects.Inc()
-			logger.Warn("nats disconnected", "error", err)
+			logger.Warn("nats disconnected", "error", creds.hide(err))
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
 			update(nc)
@@ -113,7 +113,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 		}),
 		nats.ClosedHandler(func(nc *nats.Conn) {
 			update(nc)
-			logger.Error("nats connection closed", "error", nc.LastError())
+			logger.Error("nats connection closed", "error", creds.hide(nc.LastError()))
 		}),
 		nats.ErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
 			m.asyncErrors.Inc()
@@ -121,7 +121,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 			if sub != nil {
 				subject = sub.Subject
 			}
-			logger.Warn("nats async error", "error", err, "subject", subject)
+			logger.Warn("nats async error", "error", creds.hide(err), "subject", creds.hideIn(subject))
 		}),
 	}
 	all = append(all, opts...)
