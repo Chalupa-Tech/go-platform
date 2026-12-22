@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
 ### Added (data-boundaries phase-3a)
 
 - `natsconn.Connect` sends a login when `NATS_CREDENTIALS_DIR` names a directory with the files `username` and `password` (a mounted Secret).
