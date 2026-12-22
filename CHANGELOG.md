@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Set but empty, missing or unreadable is an error at start, and so is a login or reply prefix given by the URL or an option as well.
   Unset, it connects without a login as before and logs one warning.
 - The files are read again at each reconnect, so a new password needs no restart.
-  Files that can no longer be read, or that name another user, are logged and the last good login is sent.
+  Files that can no longer be read, or that name another user, are logged and the last login read is sent.
 - With a login from the directory, replies arrive under `_INBOX_<username>` in place of `_INBOX`.
 - The `natsconn_login` gauge: 1 if the named connection sends a login, 0 if not.
 

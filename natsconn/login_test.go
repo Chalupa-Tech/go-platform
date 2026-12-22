@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -175,6 +176,9 @@ func TestConnectRefusesBadLogin(t *testing.T) {
 		"login in option":   {dir: good, opts: []nats.Option{nats.UserInfo("other", "s3cret-two")}},
 		"handler in option": {dir: good, opts: []nats.Option{nats.UserInfoHandler(func() (string, string) { return "o", "s3cret-two" })}},
 		"token in option":   {dir: good, opts: []nats.Option{nats.Token("s3cret-two")}},
+		"token handler":     {dir: good, opts: []nats.Option{nats.TokenHandler(func() string { return "s3cret-two" })}},
+		"nkey in option":    {dir: good, opts: []nats.Option{nats.Nkey("s3cret-two", func([]byte) ([]byte, error) { return nil, nil })}},
+		"jwt in option":     {dir: good, opts: []nats.Option{nats.UserJWT(func() (string, error) { return "s3cret-two", nil }, func([]byte) ([]byte, error) { return nil, nil })}},
 		"prefix in option":  {dir: good, opts: []nats.Option{nats.CustomInboxPrefix("_OTHER")}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -192,6 +196,9 @@ func TestConnectRefusesBadLogin(t *testing.T) {
 				c.Close()
 				t.Fatal("Connect succeeded")
 			}
+			if name == "empty variable" && !strings.Contains(err.Error(), "set but empty") {
+				t.Errorf("the error does not say the variable is empty: %v", err)
+			}
 			if !strings.Contains(err.Error(), CredentialsDirEnv) {
 				t.Errorf("the error does not name %s: %v", CredentialsDirEnv, err)
 			}
@@ -199,6 +206,47 @@ func TestConnectRefusesBadLogin(t *testing.T) {
 			noPassword(t, "the log", logs.String())
 		})
 	}
+}
+
+// A Secret replaced between two reads must not pair one user's name with
+// another's password. Pipes stand in for the files, so that each read of the
+// username gives the next version.
+func TestReadLoginRefusesASecretThatChangesMeanwhile(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"username", "password"} {
+		if err := syscall.Mkfifo(filepath.Join(dir, f), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go func() {
+		for _, w := range [][2]string{{"username", "svc-a"}, {"password", "s3cret-two"}, {"username", "svc-b"}} {
+			_ = os.WriteFile(filepath.Join(dir, w[0]), []byte(w[1]), 0o600)
+		}
+	}()
+	_, _, err := readLogin(dir)
+	if err == nil || !strings.Contains(err.Error(), "changed while") {
+		t.Fatalf("err = %v, want one that says the username changed", err)
+	}
+}
+
+// With the Secret's keys swapped, the password stands where the name belongs.
+// Neither file may reach the log, at start or when they change.
+func TestConnectLogsNothingFromSwappedFiles(t *testing.T) {
+	cs := newConfServer(t)
+	cs.start()
+	dir := newSecretDir(t, "s3cret-one", "svc-a")
+	t.Setenv(CredentialsDirEnv, dir.path)
+	c, logs := connectTo(t, cs)
+	id, err := c.GetClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir.set("s3cret-two", "svc-a")
+	if err := cs.current().DisconnectClientByID(id); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, func() bool { return strings.Contains(logs.String(), "nats username changed") }, "the line about the change")
+	noPassword(t, "the log", logs.String())
 }
 
 // A new password needs no restart, in the order a rotation takes: the server

@@ -262,8 +262,14 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 	}
 
 	// A stranger is out, stays out, and sees nothing more.
+	named := func() int {
+		return len(c.members[0].log.matching("[ERR]", "rid:", `authentication error - User "`+routeLogin+`"`))
+	}
+	if n := named(); n != 0 {
+		t.Errorf("%d members' own logins were refused", n)
+	}
 	wrong := c.stranger("wrong", "not-the-secret")
-	time.Sleep(3 * time.Second)
+	waitUntil(t, 10*time.Second, func() bool { return named() >= 2 }, "the wrong password to be refused again and again")
 	for i, m := range c.members {
 		for _, name := range []string{"outsider", "wrong"} {
 			if joined(t, m, name) {
@@ -378,6 +384,15 @@ func TestServerNamedAccountTakesJetStreamInACluster(t *testing.T) {
 	}
 	if info() == nil {
 		t.Error("the stream still answers: the brief's trap (section 3) no longer holds at this server version")
+	}
+	for i, m := range c.members {
+		acc, err := m.current().LookupAccount(server.DEFAULT_GLOBAL_ACCOUNT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if acc.JetStreamEnabled() {
+			t.Errorf("n%d still has JetStream in the default account", i)
+		}
 	}
 
 	set("")

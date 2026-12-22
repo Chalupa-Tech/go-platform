@@ -141,7 +141,7 @@ func Connect(url, name string, logger *slog.Logger, opts ...nats.Option) (*Conn,
 	switch {
 	case creds != nil:
 		loginGauge.WithLabelValues(name).Set(1)
-		logger.Info("nats login read", "username", creds.username)
+		logger.Info("nats login read from " + CredentialsDirEnv)
 	case sendsLogin:
 		loginGauge.WithLabelValues(name).Set(1)
 	default:
@@ -161,7 +161,9 @@ const refusalPoll = ReconnectWait / 8
 
 // logFirstRefusal says once that the server refuses the login of a connection
 // that has never been up. nats.go tells no handler about it: the error handler
-// is called for a refusal only after the first connect has succeeded.
+// is called for a refusal only after the first connect has succeeded. With
+// several servers in the URL, a dial that fails right after a refusal can hide
+// it from this; the server's own log and natsconn_connected still show it.
 func logFirstRefusal(nc *nats.Conn, logger *slog.Logger) {
 	tick := time.NewTicker(refusalPoll)
 	defer tick.Stop()

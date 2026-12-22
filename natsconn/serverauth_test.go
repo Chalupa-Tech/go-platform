@@ -398,8 +398,17 @@ func TestServerLoginsTurnedOnByReload(t *testing.T) {
 		"svc-a": `, permissions: { publish: [ "s.>", "$JS.API.>", "$JS.ACK.>" ] }`,
 	}, [2]string{"svc-a", "right-password"}, [2]string{"svc-b", "other-password"}))
 	cs.reload()
-	if err := valid.Publish("not.allowed", nil); err != nil {
+	other := dialPeer(t, cs, nats.UserInfo("svc-b", "other-password"))
+	sub, err := other.SubscribeSync("not.allowed")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := errors.Join(other.Flush(), valid.Publish("not.allowed", []byte("refused")), valid.Flush(),
+		other.Publish("not.allowed", []byte("control"))); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := sub.NextMsg(5 * time.Second); err != nil || string(m.Data) != "control" {
+		t.Errorf("first message on the limited subject = %v (%v), want only the one from the login that may publish it", m, err)
 	}
 	waitUntil(t, 5*time.Second, func() bool {
 		return len(cs.log.matching("[ERR]", "Publish Violation", `"not.allowed"`)) > 0
@@ -441,8 +450,8 @@ func TestServerReloadWithMissingIncludeKeepsRunning(t *testing.T) {
 	addStream(t, js, 1)
 
 	cs.write("nats-config/nats.conf", cs.mainConf("include ../not-mounted/auth.conf\n"))
-	if err := cs.tryReload(); err == nil {
-		t.Fatal("reload with a missing include succeeded")
+	if err := cs.current().Reload(); err == nil || !strings.Contains(err.Error(), "not-mounted") {
+		t.Fatalf("the server's own reload with a missing include: %v, want an error that names it", err)
 	} else {
 		t.Logf("reload error: %v", err)
 	}
@@ -487,7 +496,9 @@ func TestServerNamedAccountTakesJetStreamFromDefaultAccountAtRestart(t *testing.
 	if err == nil {
 		t.Fatal("the default account still has its stream after a restart: the brief's trap (section 3) no longer holds at this server version")
 	}
-	t.Logf("after the restart: %v", err)
+	if !errors.Is(err, jetstream.ErrJetStreamNotEnabledForAccount) {
+		t.Errorf("after the restart: %v, want JetStream not enabled for the account", err)
+	}
 
 	cs.write("nats-config/nats.conf", cs.mainConf(""))
 	restart()
@@ -523,7 +534,14 @@ func TestServerLoginCannotReadAnothersReplies(t *testing.T) {
 	}
 	refusedDefault := listen(b, "_INBOX.>")
 	refusedOther := listen(b, "_INBOX_svc-a.>")
-	unlimited := listen(snoop, "_INBOX_svc-a.>") // the control: replies do pass here
+	unlimited := listen(snoop, "_INBOX_svc-a.>") // the controls: replies do pass here
+	unlimitedDefault := listen(snoop, "_INBOX.>")
+	if err := errors.Join(snoop.Publish("_INBOX.probe", []byte("reply")), snoop.Flush()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unlimitedDefault.NextMsg(5 * time.Second); err != nil {
+		t.Errorf("the control login did not see a reply under _INBOX: %v", err)
+	}
 
 	js := newJS(t, a.Conn)
 	addStream(t, js, 1)

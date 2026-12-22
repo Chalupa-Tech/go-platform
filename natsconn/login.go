@@ -87,7 +87,7 @@ func readValue(path string) (string, error) {
 }
 
 // userInfo is the nats.UserInfoCB: nats.go calls it for each CONNECT. When the
-// files cannot be read, or name another user, it sends the last good login, so
+// files cannot be read, or name another user, it sends the last login read, so
 // a bad write to the Secret does not take down a login that still works.
 func (l *login) userInfo() (string, string) {
 	l.mu.Lock()
@@ -97,8 +97,9 @@ func (l *login) userInfo() (string, string) {
 	case err != nil:
 		l.logger.Warn("nats login could not be read again, sending the last one", "error", err)
 	case username != l.username:
-		l.logger.Error("nats username changed, sending the last login until this process restarts",
-			"username", l.username, "new_username", username)
+		// Neither name is logged: a Secret with its keys swapped would put the
+		// password here.
+		l.logger.Error("nats username changed, sending the last login until this process restarts")
 	default:
 		l.password = password
 	}
