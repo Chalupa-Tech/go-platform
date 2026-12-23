@@ -111,7 +111,6 @@ func TestSubjects(t *testing.T) {
 		{EventSubject("fred", "release"), "events.fred.release"},
 		{EventsHistorySubject("sec_history", "filing"), "events_history.sec_history.filing"},
 		{EventsHistoryConsumer, "market-store-events-history"},
-		{SubjectEdgarStatementsFetch, "edgar.statements.fetch"},
 		{SubjectEdgarStatementsFiling, "edgar.statements.filing"},
 		{SubjectEdgarStatementsFiler, "edgar.statements.filer"},
 		{SubjectEdgarLiveStatements, "edgar_live.statements"},

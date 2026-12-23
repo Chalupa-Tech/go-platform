@@ -235,10 +235,9 @@ const (
 	// EdgarAll matches every EDGAR subject.
 	EdgarAll = "edgar.>"
 
-	// SubjectEdgarStatementsFetch carries what one fetch read: its source
-	// file, size and digest. Sent before the fetch's other messages.
-	SubjectEdgarStatementsFetch = "edgar.statements.fetch"
-	// SubjectEdgarStatementsFiling carries one filing with its facts.
+	// SubjectEdgarStatementsFiling carries one filing with its facts. Every
+	// message describes the fetch it belongs to, so none depends on another
+	// having come first.
 	SubjectEdgarStatementsFiling = "edgar.statements.filing"
 	// SubjectEdgarStatementsFiler closes one filer of a fetch with the counts
 	// declared for it.
@@ -268,7 +267,11 @@ func EdgarConfig(replicas int) jetstream.StreamConfig {
 // consumers that react to them. A history load never publishes here. Its
 // subjects are outside EdgarAll, as two streams may not share one.
 const (
-	EdgarLive           = "EDGAR_LIVE"
+	EdgarLive = "EDGAR_LIVE"
+	// EdgarLiveMaxAge and EdgarLiveMaxBytes: whichever is reached first drops
+	// the oldest filings. A consumer that was away longer reads what it missed
+	// from the database, where every filing goes by way of EDGAR; a slow
+	// consumer must not stop the publisher.
 	EdgarLiveMaxAge     = 7 * 24 * time.Hour
 	EdgarLiveMaxBytes   = 128 * 1024 * 1024 // 128 MiB
 	EdgarLiveDuplicates = 2 * time.Minute
