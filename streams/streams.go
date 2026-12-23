@@ -224,6 +224,78 @@ func EventsHistorySubject(source, eventType string) string {
 	return SubjectEventsHistory + "." + source + "." + eventType
 }
 
+// EDGAR: statement values from the SEC's companyfacts files, published by
+// go-event-feed (statements-history, and its live path) and stored by
+// go-market-store. The insider, fails-to-deliver and 13F loads are to use the
+// same stream.
+const (
+	Edgar           = "EDGAR"
+	EdgarMaxBytes   = 256 * 1024 * 1024 // 256 MiB
+	EdgarDuplicates = 2 * time.Minute
+	// EdgarAll matches every EDGAR subject.
+	EdgarAll = "edgar.>"
+
+	// SubjectEdgarStatementsFiling carries one filing with its facts. Every
+	// message describes the fetch it belongs to, so none depends on another
+	// having come first.
+	SubjectEdgarStatementsFiling = "edgar.statements.filing"
+	// SubjectEdgarStatementsFiler closes one filer of a fetch with the counts
+	// declared for it.
+	SubjectEdgarStatementsFiler = "edgar.statements.filer"
+
+	// EdgarConsumer is go-market-store's durable consumer on EDGAR.
+	EdgarConsumer = "market-store-edgar"
+)
+
+// EdgarConfig is the EDGAR stream definition, with the same retention and
+// discard rules as FinraConfig for the same reasons. A work queue takes no
+// second consumer of a subject: what reacts to a new filing's values reads
+// EDGAR_LIVE.
+func EdgarConfig(replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:       Edgar,
+		Subjects:   []string{EdgarAll},
+		Retention:  jetstream.WorkQueuePolicy,
+		MaxBytes:   EdgarMaxBytes,
+		Discard:    jetstream.DiscardNew,
+		Duplicates: EdgarDuplicates,
+		Replicas:   replicas,
+	}
+}
+
+// EDGAR_LIVE: the statement values of filings accepted now, for any number of
+// consumers that react to them. A history load never publishes here. Its
+// subjects are outside EdgarAll, as two streams may not share one.
+const (
+	EdgarLive = "EDGAR_LIVE"
+	// EdgarLiveMaxAge and EdgarLiveMaxBytes: whichever is reached first drops
+	// the oldest filings. A consumer that was away longer reads what it missed
+	// from the database, where every filing goes by way of EDGAR; a slow
+	// consumer must not stop the publisher.
+	EdgarLiveMaxAge     = 7 * 24 * time.Hour
+	EdgarLiveMaxBytes   = 128 * 1024 * 1024 // 128 MiB
+	EdgarLiveDuplicates = 2 * time.Minute
+	// EdgarLiveAll matches every live EDGAR subject.
+	EdgarLiveAll = "edgar_live.>"
+
+	// SubjectEdgarLiveStatements carries one new filing with its facts, the
+	// same body as SubjectEdgarStatementsFiling.
+	SubjectEdgarLiveStatements = "edgar_live.statements"
+)
+
+// EdgarLiveConfig is the EDGAR_LIVE stream definition.
+func EdgarLiveConfig(replicas int) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:       EdgarLive,
+		Subjects:   []string{EdgarLiveAll},
+		Retention:  jetstream.LimitsPolicy,
+		MaxAge:     EdgarLiveMaxAge,
+		MaxBytes:   EdgarLiveMaxBytes,
+		Duplicates: EdgarLiveDuplicates,
+		Replicas:   replicas,
+	}
+}
+
 // Wildcard matches every subject one or more tokens below subject:
 // Wildcard(SubjectQuote) is "market.quote.>".
 func Wildcard(subject string) string { return subject + ".>" }

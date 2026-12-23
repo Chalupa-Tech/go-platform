@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+### Added (market-data phase-42a)
+
+- `streams`: `EDGAR` (statement values from SEC filings, a work queue read by `market-store-edgar`) and `EDGAR_LIVE` (the values of filings accepted now, for any number of consumers; the oldest go after 7 days or past 128 MiB, and the database has them all), with their subjects.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added (data-boundaries phase-3a)
