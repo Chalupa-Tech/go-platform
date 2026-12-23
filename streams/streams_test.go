@@ -141,6 +141,9 @@ func TestStreamSubjectsDoNotOverlap(t *testing.T) {
 	} {
 		for _, subj := range c.Subjects {
 			first, _, _ := strings.Cut(subj, ".")
+			if strings.ContainsAny(first, "*>") {
+				t.Errorf("%s takes %s: a wildcard first token overlaps other streams", c.Name, subj)
+			}
 			if other, ok := seen[first]; ok {
 				t.Errorf("%s and %s both take %s.*", other, c.Name, first)
 			}
