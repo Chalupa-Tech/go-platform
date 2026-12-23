@@ -2,6 +2,7 @@ package streams
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +16,8 @@ import (
 // 2026-12-09 from go-event-feed internal/finra/message.go and
 // internal/listings/message.go; EVENTS_HISTORY on 2026-12-13 from
 // go-market-store internal/consumer/events_history.go and chalupa-brain's
-// market-data phase 41 brief). A change here changes a live stream: it is
+// market-data phase 41 brief; EDGAR and EDGAR_LIVE on 2026-12-23 from
+// chalupa-brain's market-data history-backfills brief, section 5). A change here changes a live stream: it is
 // not a refactor.
 func TestStreamConfigsMatchServices(t *testing.T) {
 	cases := []struct {
@@ -74,6 +76,24 @@ func TestStreamConfigsMatchServices(t *testing.T) {
 			Duplicates: 2 * time.Minute,
 			Replicas:   3,
 		}},
+		{"EDGAR", EdgarConfig(3), jetstream.StreamConfig{
+			Name:       "EDGAR",
+			Subjects:   []string{"edgar.>"},
+			Retention:  jetstream.WorkQueuePolicy,
+			MaxBytes:   256 * 1024 * 1024,
+			Discard:    jetstream.DiscardNew,
+			Duplicates: 2 * time.Minute,
+			Replicas:   3,
+		}},
+		{"EDGAR_LIVE", EdgarLiveConfig(3), jetstream.StreamConfig{
+			Name:       "EDGAR_LIVE",
+			Subjects:   []string{"edgar_live.>"},
+			Retention:  jetstream.LimitsPolicy,
+			MaxAge:     7 * 24 * time.Hour,
+			MaxBytes:   128 * 1024 * 1024,
+			Duplicates: 2 * time.Minute,
+			Replicas:   3,
+		}},
 	}
 	for _, c := range cases {
 		if !reflect.DeepEqual(c.got, c.want) {
@@ -91,6 +111,11 @@ func TestSubjects(t *testing.T) {
 		{EventSubject("fred", "release"), "events.fred.release"},
 		{EventsHistorySubject("sec_history", "filing"), "events_history.sec_history.filing"},
 		{EventsHistoryConsumer, "market-store-events-history"},
+		{SubjectEdgarStatementsFetch, "edgar.statements.fetch"},
+		{SubjectEdgarStatementsFiling, "edgar.statements.filing"},
+		{SubjectEdgarStatementsFiler, "edgar.statements.filer"},
+		{SubjectEdgarLiveStatements, "edgar_live.statements"},
+		{EdgarConsumer, "market-store-edgar"},
 		{Wildcard(SubjectQuote), "market.quote.>"},
 		{SubjectTokenExpiring, "schwab.token.expiring"},
 		{SubjectTokenRefreshed, "schwab.token.refreshed"},
@@ -103,6 +128,24 @@ func TestSubjects(t *testing.T) {
 	for _, c := range cases {
 		if c.got != c.want {
 			t.Errorf("subject = %q, want %q", c.got, c.want)
+		}
+	}
+}
+
+// NATS refuses a stream whose subjects overlap another's, so each stream's
+// first token is its own.
+func TestStreamSubjectsDoNotOverlap(t *testing.T) {
+	seen := map[string]string{}
+	for _, c := range []jetstream.StreamConfig{
+		TokensConfig(1), MarketConfig(1), EventsConfig(1), FinraConfig(1), ListingsConfig(1),
+		EventsHistoryConfig(1), EdgarConfig(1), EdgarLiveConfig(1),
+	} {
+		for _, subj := range c.Subjects {
+			first, _, _ := strings.Cut(subj, ".")
+			if other, ok := seen[first]; ok {
+				t.Errorf("%s and %s both take %s.*", other, c.Name, first)
+			}
+			seen[first] = c.Name
 		}
 	}
 }
