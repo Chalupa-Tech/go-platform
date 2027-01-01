@@ -20,3 +20,21 @@ permissions:
 jobs:
   ci:
     uses: Chalupa-Tech/chalupa-infra/.github/workflows/go-ci-reusable.yml@main
+
+  # The NATS tests again, on the server version in natsserver.mod (the reason it
+  # is not in go.mod is at the top of that file). The job above has run them on
+  # the version in go.mod.
+  nats-server-next:
+    name: NATS Tests on the Next Server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: natsserver.sum
+      - name: Say which server this runs
+        run: go list -modfile=natsserver.mod -m github.com/nats-io/nats-server/v2
+      - name: Test
+        run: go test -modfile=natsserver.mod -race -count=1 -timeout 12m ./natsconn/... ./streams/...
