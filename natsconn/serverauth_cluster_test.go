@@ -348,6 +348,8 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 		}
 		return out
 	}
+	late := missing()
+	deadline := time.Now().Add(45 * time.Second)
 	held := stored(t, js)
 	for i := range sent {
 		if body := "steady-" + strconv.Itoa(i); !held[body] {
@@ -360,8 +362,7 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 	// heartbeats and asks again. Runs in which it did (chalupa-brain, platform
 	// phase 180): server 2.14.11 with client 1.55.0, 17 of 42; server 2.12.15
 	// with client 1.55.0, 1 of 42, and with 1.53.0, 2 of 42.
-	late := missing()
-	waitUntil(t, 45*time.Second, func() bool { return len(missing()) == 0 }, fmt.Sprintf("the %d messages unread at the end", len(late)))
+	waitUntil(t, time.Until(deadline), func() bool { return len(missing()) == 0 }, fmt.Sprintf("the %d messages unread at the end", len(late)))
 	t.Logf("published %d messages through the restarts and reloads; %d were unread at the end and came later", sent, len(late))
 	if sent < 50 {
 		t.Errorf("sent %d", sent)
