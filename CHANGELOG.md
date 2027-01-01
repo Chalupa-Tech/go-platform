@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tests (platform phase-180)
+
+- The `natsconn` and `streams` tests also run on nats-server 2.14.11, from `natsserver.mod`. `go.mod` is unchanged, so nothing that imports this module needs a newer Go.
+
 ## [0.11.0] - 2026-12-23
 
 ### Added (market-data phase-42a)
