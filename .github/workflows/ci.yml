@@ -21,32 +21,29 @@ jobs:
   ci:
     uses: Chalupa-Tech/chalupa-infra/.github/workflows/go-ci-reusable.yml@main
 
-  # The NATS tests again, on the server version in natsserver.mod (the reason it
-  # is not in go.mod is at the top of that file). The job above has run them on
-  # the version in go.mod.
+  # The NATS tests again, on the server version the cluster is moving to
+  # (chalupa-brain, platform phase 180); the job above runs them on go.mod's.
+  # It is not in go.mod, because nats-server 2.14.11 declares go 1.27, and a
+  # module's `go` line is a minimum for everything that imports it: each service
+  # would have to build with Go 1.27 for a server it never runs. It brings the
+  # client nats.go 1.55.0; 1.53.0 against this server runs in chalupa-infra's
+  # scripts/nats-upgrade-rehearsal. The steps work on a laptop too.
   nats-server-next:
     name: NATS Tests on the Next Server
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      NEXT: v2.14.11
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.5'
-          cache-dependency-path: natsserver.sum
-      - name: natsserver.mod is not behind go.mod
+      - name: go.mod with the next server
         run: |
-          behind=0
-          while read -r module version; do
-            next=$(awk -v m="$module" '$1 == m {print $2}' natsserver.mod)
-            [ -n "$next" ] || continue # only the other server needs it
-            if [ "$(printf '%s\n' "$version" "$next" | sort -V | tail -1)" != "$next" ]; then
-              echo "::error file=natsserver.mod::$module is $next here and $version in go.mod: make natsserver.mod again, as its first lines say"
-              behind=1
-            fi
-          done < <(awk '/^\t[^ ]+ v/ {print $1, $2}' go.mod)
-          exit "$behind"
-      - name: Say which server this runs
-        run: go list -modfile=natsserver.mod -m github.com/nats-io/nats-server/v2
+          cp go.mod next.mod && cp go.sum next.sum
+          go get -modfile=next.mod "github.com/nats-io/nats-server/v2@$NEXT"
+          go list -modfile=next.mod -m github.com/nats-io/nats-server/v2 | tee server
+          grep -qxF "github.com/nats-io/nats-server/v2 $NEXT" server
       - name: Test
-        run: go test -modfile=natsserver.mod -race -count=1 -timeout 12m ./natsconn/...
+        run: go test -modfile=next.mod -race -count=1 -timeout 12m ./natsconn/...

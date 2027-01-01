@@ -348,26 +348,21 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 		}
 		return out
 	}
+	held := stored(t, js)
+	for i := range sent {
+		if body := "steady-" + strconv.Itoa(i); !held[body] {
+			t.Errorf("%s was acknowledged and is not in the stream", body)
+		}
+	}
 	// Late is not lost. One message on its way over a route that is dropped
 	// comes again after the consumer's AckWait (30 s). And the whole reading can
 	// stop for up to 30 s after a member restarts, until the client misses two
-	// heartbeats and asks again: in 17 of 42 runs on 2.14.11, and in 3 of 84 on
-	// 2.12.15 with the clients 1.53.0 and 1.55.0, so it is the server's doing
-	// (chalupa-brain platform phase 180).
-	began := time.Now()
-	time.Sleep(time.Second)
+	// heartbeats and asks again. Runs in which it did (chalupa-brain, platform
+	// phase 180): server 2.14.11 with client 1.55.0, 17 of 42; server 2.12.15
+	// with client 1.55.0, 1 of 42, and with 1.53.0, 2 of 42.
 	late := missing()
-	if len(late) > 0 {
-		held := stored(t, js)
-		for _, body := range late {
-			if !held[body] {
-				t.Errorf("%s was acknowledged and is not in the stream", body)
-			}
-		}
-		t.Logf("unread at the end, and in the stream: %d, from %s to %s", len(late), late[0], late[len(late)-1])
-	}
-	waitUntil(t, 45*time.Second, func() bool { return len(missing()) == 0 }, fmt.Sprintf("the late messages %v", late))
-	t.Logf("published %d messages through the restarts and reloads; %d were unread at the end, the last of them read %s later; none missing", sent, len(late), time.Since(began).Round(time.Second))
+	waitUntil(t, 45*time.Second, func() bool { return len(missing()) == 0 }, fmt.Sprintf("the %d messages unread at the end", len(late)))
+	t.Logf("published %d messages through the restarts and reloads; %d were unread at the end and came later", sent, len(late))
 	if sent < 50 {
 		t.Errorf("sent %d", sent)
 	}
