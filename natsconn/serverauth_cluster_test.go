@@ -340,17 +340,54 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 
 	close(stop)
 	sent := <-done
-	waitUntil(t, 20*time.Second, func() bool { return sent == 0 || got.has("steady-"+strconv.Itoa(sent-1)) }, "the last message")
-	missing := 0
+	missing := func() (out []string) {
+		for i := range sent {
+			if body := "steady-" + strconv.Itoa(i); !got.has(body) {
+				out = append(out, body)
+			}
+		}
+		return out
+	}
+	late := missing()
+	deadline := time.Now().Add(45 * time.Second)
+	held := stored(t, js)
 	for i := range sent {
-		if !got.has("steady-" + strconv.Itoa(i)) {
-			missing++
+		if body := "steady-" + strconv.Itoa(i); !held[body] {
+			t.Errorf("%s was acknowledged and is not in the stream", body)
 		}
 	}
-	t.Logf("published %d messages through the restarts and reloads, %d missing", sent, missing)
-	if sent < 50 || missing > 0 {
-		t.Errorf("sent %d, missing %d", sent, missing)
+	// Late is not lost. One message on its way over a route that is dropped
+	// comes again after the consumer's AckWait (30 s). And the whole reading can
+	// stop for up to 30 s after a member restarts, until the client misses two
+	// heartbeats and asks again. Runs in which it did (chalupa-brain, platform
+	// phase 180): server 2.14.11 with client 1.55.0, 17 of 42; server 2.12.15
+	// with client 1.55.0, 1 of 42, and with 1.53.0, 2 of 42.
+	waitUntil(t, time.Until(deadline), func() bool { return len(missing()) == 0 }, fmt.Sprintf("the %d messages unread at the end", len(late)))
+	t.Logf("published %d messages through the restarts and reloads; %d were unread at the end and came later", sent, len(late))
+	if sent < 50 {
+		t.Errorf("sent %d", sent)
 	}
+}
+
+// stored is the body of every message in the stream S.
+func stored(t *testing.T, js jetstream.JetStream) map[string]bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := js.Stream(ctx, "S")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	st := s.CachedInfo().State
+	for seq := st.FirstSeq; seq <= st.LastSeq; seq++ {
+		m, err := s.GetMsg(ctx, seq)
+		if err != nil {
+			t.Fatalf("message %d: %v", seq, err)
+		}
+		out[string(m.Data)] = true
+	}
+	return out
 }
 
 // The accounts trap in a cluster: after a reload the stream still answers, and
