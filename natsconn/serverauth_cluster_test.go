@@ -348,9 +348,12 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 		}
 		return out
 	}
-	// A message on its way over a route that is dropped comes again, but only
-	// after the consumer's AckWait (30 s): late, the last one included, is not
-	// lost. It happens in about one run in ten, on 2.12.15 and 2.14.11 alike.
+	// Late is not lost. One message on its way over a route that is dropped
+	// comes again after the consumer's AckWait (30 s). And the whole reading can
+	// stop for up to 30 s after a member restarts, until the client misses two
+	// heartbeats and asks again: in 17 of 42 runs on 2.14.11, and in 3 of 84 on
+	// 2.12.15 with the clients 1.53.0 and 1.55.0, so it is the server's doing
+	// (chalupa-brain platform phase 180).
 	time.Sleep(time.Second)
 	late := missing()
 	if len(late) > 0 {
