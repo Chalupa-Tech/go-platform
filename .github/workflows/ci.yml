@@ -34,7 +34,19 @@ jobs:
         with:
           go-version: '1.27.5'
           cache-dependency-path: natsserver.sum
+      - name: natsserver.mod is not behind go.mod
+        run: |
+          behind=0
+          while read -r module version; do
+            next=$(awk -v m="$module" '$1 == m {print $2}' natsserver.mod)
+            [ -n "$next" ] || continue # only the other server needs it
+            if [ "$(printf '%s\n' "$version" "$next" | sort -V | tail -1)" != "$next" ]; then
+              echo "::error file=natsserver.mod::$module is $next here and $version in go.mod: make natsserver.mod again, as its first lines say"
+              behind=1
+            fi
+          done < <(awk '/^\t[^ ]+ v/ {print $1, $2}' go.mod)
+          exit "$behind"
       - name: Say which server this runs
         run: go list -modfile=natsserver.mod -m github.com/nats-io/nats-server/v2
       - name: Test
-        run: go test -modfile=natsserver.mod -race -count=1 -timeout 12m ./natsconn/... ./streams/...
+        run: go test -modfile=natsserver.mod -race -count=1 -timeout 12m ./natsconn/...

@@ -1,12 +1,15 @@
 // The NATS server the cluster is moving to (chalupa-brain, platform phase 180),
-// for the tests only: `go test -modfile=natsserver.mod ./natsconn/... ./streams/...`.
+// for the tests only: `go test -modfile=natsserver.mod ./natsconn/...`.
 //
 // Not in go.mod, because nats-server 2.14.11 declares go 1.27, and a module's
 // `go` line is a minimum for everything that imports it: each service would have
 // to build with Go 1.27 for a server it never runs. go.mod keeps 2.12.15, the
 // version the cluster is leaving, so CI runs the tests on both.
 //
-// After a change to go.mod, make it again:
+// The new server also brings the client nats.go 1.55.0. Our services' 1.53.0
+// against the new server runs in chalupa-infra's scripts/nats-upgrade-rehearsal.
+//
+// After a change to go.mod, make it again (CI says when it is behind):
 //   cp go.mod natsserver.mod && cp go.sum natsserver.sum
 //   GOTOOLCHAIN=go1.27.5 go get -modfile=natsserver.mod github.com/nats-io/nats-server/v2@<version>
 //   GOTOOLCHAIN=go1.27.5 go mod tidy -modfile=natsserver.mod

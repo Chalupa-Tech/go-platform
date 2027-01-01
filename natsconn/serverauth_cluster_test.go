@@ -354,6 +354,7 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 	// heartbeats and asks again: in 17 of 42 runs on 2.14.11, and in 3 of 84 on
 	// 2.12.15 with the clients 1.53.0 and 1.55.0, so it is the server's doing
 	// (chalupa-brain platform phase 180).
+	began := time.Now()
 	time.Sleep(time.Second)
 	late := missing()
 	if len(late) > 0 {
@@ -363,11 +364,10 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 				t.Errorf("%s was acknowledged and is not in the stream", body)
 			}
 		}
-		t.Logf("late, and in the stream: %d, from %s to %s", len(late), late[0], late[len(late)-1])
+		t.Logf("unread at the end, and in the stream: %d, from %s to %s", len(late), late[0], late[len(late)-1])
 	}
-	began := time.Now()
 	waitUntil(t, 45*time.Second, func() bool { return len(missing()) == 0 }, fmt.Sprintf("the late messages %v", late))
-	t.Logf("published %d messages through the restarts and reloads, %d late by up to %s, none missing", sent, len(late), time.Since(began).Round(time.Second))
+	t.Logf("published %d messages through the restarts and reloads; %d were unread at the end, the last of them read %s later; none missing", sent, len(late), time.Since(began).Round(time.Second))
 	if sent < 50 {
 		t.Errorf("sent %d", sent)
 	}
