@@ -22,4 +22,5 @@ jobs:
       - run: |
           go test -c -race -modfile=${{ matrix.mod }} -o t.bin ./natsconn
           go version -m t.bin | grep nats-server
-          cd natsconn && ../t.bin -test.run 'TestServerRouteLoginTurnedOnByReload' -test.count=14 -test.timeout 12m -test.v 2>&1 | tee ../out.txt | grep -E '^(---|ok|PASS|FAIL)|published|not there when|timed out|waiting' ; exit ${PIPESTATUS[0]}
+          set +e; cd natsconn; ../t.bin -test.run 'TestServerRouteLoginTurnedOnByReload' -test.count=14 -test.timeout 12m -test.v > ../out.txt 2>&1; code=$?
+          grep -v -E '\[(DBG|INF|TRC)\]' ../out.txt | cut -c1-400; exit $code

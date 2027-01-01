@@ -340,7 +340,6 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 
 	close(stop)
 	sent := <-done
-	waitUntil(t, 20*time.Second, func() bool { return sent == 0 || got.has("steady-"+strconv.Itoa(sent-1)) }, "the last message")
 	missing := func() (out []string) {
 		for i := range sent {
 			if body := "steady-" + strconv.Itoa(i); !got.has(body) {
@@ -349,16 +348,15 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 		}
 		return out
 	}
-	// A message on its way over a route that is dropped is delivered again, but
-	// only after the consumer's AckWait (30 s), so the last one can arrive before
-	// an earlier one. What matters is whether the stream has it and it comes.
+	// A message on its way over a route that is dropped comes again, but only
+	// after the consumer's AckWait (30 s): late, the last one included, is not
+	// lost. It happens in about one run in ten, on 2.12.15 and 2.14.11 alike.
+	time.Sleep(time.Second)
 	late := missing()
 	for _, body := range late {
-		t.Logf("%s not there when the last message was: stored %t", body, stored(t, js, body))
+		t.Logf("%s is late: stored %t", body, stored(t, js, body))
 	}
-	if len(late) > 0 {
-		waitUntil(t, 45*time.Second, func() bool { return len(missing()) == 0 }, fmt.Sprintf("the late messages %v", late))
-	}
+	waitUntil(t, 45*time.Second, func() bool { return len(missing()) == 0 }, fmt.Sprintf("the late messages %v", late))
 	t.Logf("published %d messages through the restarts and reloads, %d late, %d missing", sent, len(late), len(missing()))
 	if sent < 50 {
 		t.Errorf("sent %d", sent)
