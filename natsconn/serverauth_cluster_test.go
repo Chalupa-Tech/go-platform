@@ -353,18 +353,25 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 	// lost. It happens in about one run in ten, on 2.12.15 and 2.14.11 alike.
 	time.Sleep(time.Second)
 	late := missing()
-	for _, body := range late {
-		t.Logf("%s is late: stored %t", body, stored(t, js, body))
+	if len(late) > 0 {
+		held := stored(t, js)
+		for _, body := range late {
+			if !held[body] {
+				t.Errorf("%s was acknowledged and is not in the stream", body)
+			}
+		}
+		t.Logf("late, and in the stream: %d, from %s to %s", len(late), late[0], late[len(late)-1])
 	}
+	began := time.Now()
 	waitUntil(t, 45*time.Second, func() bool { return len(missing()) == 0 }, fmt.Sprintf("the late messages %v", late))
-	t.Logf("published %d messages through the restarts and reloads, %d late, %d missing", sent, len(late), len(missing()))
+	t.Logf("published %d messages through the restarts and reloads, %d late by up to %s, none missing", sent, len(late), time.Since(began).Round(time.Second))
 	if sent < 50 {
 		t.Errorf("sent %d", sent)
 	}
 }
 
-// stored reports whether the stream S holds a message with this body.
-func stored(t *testing.T, js jetstream.JetStream, body string) bool {
+// stored is the body of every message in the stream S.
+func stored(t *testing.T, js jetstream.JetStream) map[string]bool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -372,17 +379,16 @@ func stored(t *testing.T, js jetstream.JetStream, body string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out := map[string]bool{}
 	st := s.CachedInfo().State
 	for seq := st.FirstSeq; seq <= st.LastSeq; seq++ {
 		m, err := s.GetMsg(ctx, seq)
 		if err != nil {
 			t.Fatalf("message %d: %v", seq, err)
 		}
-		if string(m.Data) == body {
-			return true
-		}
+		out[string(m.Data)] = true
 	}
-	return false
+	return out
 }
 
 // The accounts trap in a cluster: after a reload the stream still answers, and

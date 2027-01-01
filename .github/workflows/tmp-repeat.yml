@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mod: [go.mod, natsserver.mod]
+        mod: [go.mod, client155.mod, natsserver.mod]
         shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
@@ -20,7 +20,8 @@ jobs:
           go-version: '1.27.5'
           cache-dependency-path: natsserver.sum
       - run: |
+          cp go.mod client155.mod; cp go.sum client155.sum; go get -modfile=client155.mod github.com/nats-io/nats.go@v1.55.0
           go test -c -race -modfile=${{ matrix.mod }} -o t.bin ./natsconn
-          go version -m t.bin | grep nats-server
+          go version -m t.bin | grep -E 'nats-server|nats.go'
           set +e; cd natsconn; ../t.bin -test.run 'TestServerRouteLoginTurnedOnByReload' -test.count=14 -test.timeout 12m -test.v > ../out.txt 2>&1; code=$?
           grep -v -E '\[(DBG|INF|TRC)\]' ../out.txt | cut -c1-400; exit $code
