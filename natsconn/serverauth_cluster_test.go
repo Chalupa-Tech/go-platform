@@ -341,16 +341,50 @@ func TestServerRouteLoginTurnedOnByReload(t *testing.T) {
 	close(stop)
 	sent := <-done
 	waitUntil(t, 20*time.Second, func() bool { return sent == 0 || got.has("steady-"+strconv.Itoa(sent-1)) }, "the last message")
-	missing := 0
-	for i := range sent {
-		if !got.has("steady-" + strconv.Itoa(i)) {
-			missing++
+	missing := func() (out []string) {
+		for i := range sent {
+			if body := "steady-" + strconv.Itoa(i); !got.has(body) {
+				out = append(out, body)
+			}
+		}
+		return out
+	}
+	// A message on its way over a route that is dropped is delivered again, but
+	// only after the consumer's AckWait (30 s), so the last one can arrive before
+	// an earlier one. What matters is whether the stream has it and it comes.
+	late := missing()
+	for _, body := range late {
+		t.Logf("%s not there when the last message was: stored %t", body, stored(t, js, body))
+	}
+	if len(late) > 0 {
+		waitUntil(t, 45*time.Second, func() bool { return len(missing()) == 0 }, fmt.Sprintf("the late messages %v", late))
+	}
+	t.Logf("published %d messages through the restarts and reloads, %d late, %d missing", sent, len(late), len(missing()))
+	if sent < 50 {
+		t.Errorf("sent %d", sent)
+	}
+}
+
+// stored reports whether the stream S holds a message with this body.
+func stored(t *testing.T, js jetstream.JetStream, body string) bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := js.Stream(ctx, "S")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := s.CachedInfo().State
+	for seq := st.FirstSeq; seq <= st.LastSeq; seq++ {
+		m, err := s.GetMsg(ctx, seq)
+		if err != nil {
+			t.Fatalf("message %d: %v", seq, err)
+		}
+		if string(m.Data) == body {
+			return true
 		}
 	}
-	t.Logf("published %d messages through the restarts and reloads, %d missing", sent, missing)
-	if sent < 50 || missing > 0 {
-		t.Errorf("sent %d, missing %d", sent, missing)
-	}
+	return false
 }
 
 // The accounts trap in a cluster: after a reload the stream still answers, and
